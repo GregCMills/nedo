@@ -120,7 +120,7 @@ def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V,
 
 
 @triton.jit
-def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2, POOL, DIRECTION, N,
+def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2, POOL, DIRECTION, PIN, N,
                  PADDED: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
@@ -158,7 +158,8 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
     hb += tl.load(B4 + cb)[None, :] + rb
 
     ha, hb = _normalize(ha, hb, EPS)
-    keep = (rows < N)[:, None]
+    # Pool free vertices only, matching LearnedOptimizer.forward.
+    keep = ((rows < N) & (tl.load(PIN + rows, rows < N, 1) == 0))[:, None]
     tl.atomic_add(POOL + ca, (tl.sum(tl.where(keep, ha, 0.0), 0) * POOL_SCALE).to(tl.int64))
     tl.atomic_add(POOL + cb, (tl.sum(tl.where(keep, hb, 0.0), 0) * POOL_SCALE).to(tl.int64))
     xa = ha.to(dtype)
@@ -171,9 +172,12 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
 
 
 @triton.jit
-def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, N, ROWS: tl.constexpr):
+def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, STAT, N, NPARTS,
+                 PARTS: tl.constexpr, ROWS: tl.constexpr):
+    part = tl.arange(0, PARTS)
+    free = tl.maximum(tl.sum(tl.load(STAT + 2 * PARTS + part, part < NPARTS, 0.0), 0), 1.0)
     k = tl.arange(0, 128)
-    pooled = tl.load(POOL + k).to(tl.float32) * (1.0 / POOL_SCALE) / N
+    pooled = tl.load(POOL + k).to(tl.float32) * (1.0 / POOL_SCALE) / free
     y = _silu(tl.sum(pooled[:, None] * tl.load(S1 + k[:, None] * 128 + k[None, :]), 0) + tl.load(BS1 + k))
     col = tl.arange(0, 4)
     z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
@@ -294,9 +298,10 @@ class FusedOptimizer:
             self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
         fused_update[(triton.cdiv(n, self.block),)](
             self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
-            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction, n,
+            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction,
+            pinned_u8, n,
             self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
         fused_finish[(triton.cdiv(n, 512),)](
             self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
-            update, log_scale, n, 512, num_warps=4)
+            update, log_scale, self.stat, n, self.parts, self.parts_padded, 512, num_warps=4)
         return update, History(raw, update, log_scale)

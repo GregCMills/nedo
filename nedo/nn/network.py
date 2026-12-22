@@ -22,6 +22,13 @@ def free_rms(value: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
     return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
 
 
+def free_mean(hidden: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
+    """Mean over free vertices only. Pinned vertices carry no gradient or history and would
+    otherwise pull the pooled controller input toward a constant, inflating the step size."""
+    free = (~pinned).to(hidden.dtype)[None, :, None]
+    return (hidden * free).sum(dim=1, keepdim=True) / free.sum(dim=1, keepdim=True).clamp_min(1)
+
+
 def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
     return torch.cat((
         soft_clip(raw_gradient / gradient_rms),
@@ -145,16 +152,20 @@ class LearnedOptimizer(nn.Module):
         hidden, direction = self.encode(features.flatten(0, 1), graph)
         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
         direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
-        controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
+        controller = self.scale_controller(free_mean(hidden, pinned))
         log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * direction
         return update, History(raw_gradient, update, log_scale)
 
-    def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids):
+    def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids, pinned=None):
         hidden, direction = self.encode(features, graph)
         direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
-        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
-        pooled = pooled / lengths.clamp_min(1)[:, None]
+        if pinned is None:
+            pinned = torch.zeros(hidden.shape[0], dtype=torch.bool, device=hidden.device)
+        free = (~pinned).to(hidden.dtype)[:, None]
+        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden * free)
+        counts = free.new_zeros(lengths.shape[0], 1).index_add(0, node_ids, free)
+        pooled = pooled / counts.clamp_min(1)
         controller = NormalizeBackward.apply(self.scale_controller(pooled[:, None]))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         return log_scale.exp().squeeze(1)[node_ids] * direction, log_scale
@@ -174,5 +185,5 @@ class LearnedOptimizer(nn.Module):
         return 2.0 * torch.tanh(self.scale_head(features) / 2.0) - 1.0
 
 
-def forward_packed(network: LearnedOptimizer, features, graph, previous_log_scale, lengths, node_ids):
-    return network.forward_packed(features, graph, previous_log_scale, lengths, node_ids)
+def forward_packed(network: LearnedOptimizer, features, graph, previous_log_scale, lengths, node_ids, pinned=None):
+    return network.forward_packed(features, graph, previous_log_scale, lengths, node_ids, pinned)

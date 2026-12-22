@@ -557,7 +557,7 @@ class TrainingBatch:
                 features, raw_grad = packed_node_features(
                     gradient=gradient, history=history, pinned=pinned, lengths=lengths, node_ids=node_ids)
                 updates, next_log_scale = forward_packed(
-                    network, features, MeshGraph(neighbors, row_ptr), log_scale, lengths, node_ids)
+                    network, features, MeshGraph(neighbors, row_ptr), log_scale, lengths, node_ids, pinned)
                 return updates, next_log_scale, raw_grad
 
             self._compiled_combined = torch.compile(_combined, mode="default", dynamic=True)
@@ -654,7 +654,7 @@ class TrainingBatch:
         features, raw_gradient = self.features(
             gradient=gradient, history=history, pinned=pinned,
             lengths=lengths, node_ids=node_ids)
-        updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids)
+        updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids, pinned)
         proposal = candidate + updates
         if pins is not None:
             proposal[pins] = targets
