@@ -2,6 +2,7 @@ import torch
 import warp as wp
 
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from ..sums import Forces, add_force, summed, total
 
 wp.set_module_options({"enable_backward": False})
 
@@ -10,7 +11,7 @@ wp.set_module_options({"enable_backward": False})
 def _stitch_constraints(
     x: wp.array[wp.vec3], indices: wp.array2d[wp.int64], ratios: wp.array[float], stiffness: float,
     ids: wp.array[wp.int64], targets: wp.array[wp.vec3], attachment_stiffness: float,
-    values: wp.array[float], gradient: wp.array[wp.vec3],
+    values: wp.array[float], add: bool, forces: Forces,
 ):
     row = wp.tid()
     if row < indices.shape[0]:
@@ -19,17 +20,17 @@ def _stitch_constraints(
         gap = (x[i] - x[j]) - r * (x[k] - x[j])
         if values.shape[0] > 0:
             wp.atomic_add(values, 0, 0.5 * stiffness * wp.dot(gap, gap))
-        if gradient.shape[0] > 0:
+        if add:
             force = stiffness * gap
-            wp.atomic_add(gradient, i, force)
-            wp.atomic_add(gradient, j, -(1.0 - r) * force)
-            wp.atomic_add(gradient, k, -r * force)
+            add_force(forces, int(i), force)
+            add_force(forces, int(j), -(1.0 - r) * force)
+            add_force(forces, int(k), -r * force)
     if row < ids.shape[0]:
         gap = x[ids[row]] - targets[row]
         if values.shape[0] > 0:
             wp.atomic_add(values, 1, 0.5 * attachment_stiffness * wp.dot(gap, gap))
-        if gradient.shape[0] > 0:
-            wp.atomic_add(gradient, ids[row], attachment_stiffness * gap)
+        if add:
+            add_force(forces, int(ids[row]), attachment_stiffness * gap)
 
 
 class StitchEnergy:
@@ -45,12 +46,13 @@ class StitchEnergy:
         self.launcher = KernelLauncher()
         self.empty_values = ratios.new_empty(0)
         self.empty_vectors = ratios.new_empty((0, 3))
+        self.no_forces = Forces()
         self._indices_wp = from_torch(self.indices)
         self._ratios_wp = from_torch(self.ratios)
         self._ids_wp = from_torch(self.attachment_ids)
         self._empty_targets_wp = from_torch(self.empty_vectors, dtype=wp.vec3)
 
-    def _constraints(self, candidate, values, gradient):
+    def _constraints(self, candidate, values, forces=None):
         if len(self.attachment_ids) and self.targets is None:
             raise ValueError("body attachment targets must be set before evaluation")
         count = max(len(self.indices), len(self.attachment_ids))
@@ -63,20 +65,21 @@ class StitchEnergy:
                 self.launcher.launch(_stitch_constraints, count, inputs=[
                     (candidate, wp.vec3), self._indices_wp, self._ratios_wp,
                     self.stiffness, self._ids_wp, targets, self.attachment_stiffness,
-                    values, (gradient, wp.vec3)])
+                    values, forces is not None, self.no_forces if forces is None else forces])
 
     @torch.no_grad()
     def evaluate(self, candidate, *args, **kwargs):
         value, terms = self.base.evaluate(candidate, *args, **kwargs)
         values = candidate.new_zeros(2)
-        self._constraints(candidate, values, self.empty_vectors)
+        self._constraints(candidate, values)
         terms["stitch"] = values[0]
         if len(self.attachment_ids):
             terms["attachment"] = values[1]
         return value + values.sum(), terms
 
     @torch.no_grad()
+    @summed
     def gradient(self, candidate, *args, **kwargs):
         gradient = self.base.gradient(candidate, *args, **kwargs)
-        self._constraints(candidate, self.empty_values, gradient)
+        self._constraints(candidate, self.empty_values, total())
         return gradient

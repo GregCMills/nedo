@@ -3,6 +3,7 @@ import torch
 import warp as wp
 
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from ..sums import Forces, add_force, summed, total
 
 wp.set_module_options({"enable_backward": False})
 
@@ -43,9 +44,11 @@ def _tet_gradient(
     volume: wp.array[float],
     mu: float,
     lam: float,
-    gradient: wp.array[wp.vec3],
+    forces: Forces,
 ):
     t = wp.tid()
+    if tets[t, 0] == tets[t, 1]:  # spare room (solver/room.py)
+        return
     dm = dm_inverse[t]
     i, j, k, l, f0, f1, f2, c0, c1, c2 = _tet_kinematics(x, tets, dm, t)
     pressure = lam * (wp.dot(f0, c0) - 1.0 - mu / lam)
@@ -54,10 +57,53 @@ def _tet_gradient(
     gj = wp.vec3(h[0, 0], h[1, 0], h[2, 0])
     gk = wp.vec3(h[0, 1], h[1, 1], h[2, 1])
     gl = wp.vec3(h[0, 2], h[1, 2], h[2, 2])
-    wp.atomic_add(gradient, i, -gj - gk - gl)
-    wp.atomic_add(gradient, j, gj)
-    wp.atomic_add(gradient, k, gk)
-    wp.atomic_add(gradient, l, gl)
+    add_force(forces, i, -gj - gk - gl)
+    add_force(forces, j, gj)
+    add_force(forces, k, gk)
+    add_force(forces, l, gl)
+
+
+# The same law with a mu and a lambda for each cell, already multiplied by its volume: one read
+# per cell, as above. (J - 1 - mu / lambda) is multiplied out, which saves the division.
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _cell_energy(
+    x: wp.array[wp.vec3],
+    tets: wp.array2d[wp.int32],
+    dm_inverse: wp.array[wp.mat33],
+    stiffness: wp.array[wp.vec2],
+    values: wp.array[float],
+):
+    t = wp.tid()
+    _i, _j, _k, _l, f0, f1, f2, c0, _c1, _c2 = _tet_kinematics(x, tets, dm_inverse[t], t)
+    mu, lam = stiffness[t][0], stiffness[t][1]
+    growth = wp.dot(f0, c0) - 1.0
+    invariant = wp.dot(f0, f0) + wp.dot(f1, f1) + wp.dot(f2, f2)
+    values[t] = mu * (0.5 * (invariant - 3.0) - growth) + 0.5 * lam * growth * growth
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _cell_gradient(
+    x: wp.array[wp.vec3],
+    tets: wp.array2d[wp.int32],
+    dm_inverse: wp.array[wp.mat33],
+    stiffness: wp.array[wp.vec2],
+    forces: Forces,
+):
+    t = wp.tid()
+    if tets[t, 0] == tets[t, 1]:
+        return
+    dm = dm_inverse[t]
+    i, j, k, l, f0, f1, f2, c0, c1, c2 = _tet_kinematics(x, tets, dm, t)
+    mu, lam = stiffness[t][0], stiffness[t][1]
+    pressure = lam * (wp.dot(f0, c0) - 1.0) - mu
+    h = wp.matrix_from_cols(mu * f0 + pressure * c0, mu * f1 + pressure * c1, mu * f2 + pressure * c2) * wp.transpose(dm)
+    gj = wp.vec3(h[0, 0], h[1, 0], h[2, 0])
+    gk = wp.vec3(h[0, 1], h[1, 1], h[2, 1])
+    gl = wp.vec3(h[0, 2], h[1, 2], h[2, 2])
+    add_force(forces, i, -gj - gk - gl)
+    add_force(forces, j, gj)
+    add_force(forces, k, gk)
+    add_force(forces, l, gl)
 
 
 class TetEnergy:
@@ -79,6 +125,12 @@ class TetEnergy:
         self._tets_wp = from_torch(self._tets_i32)
         self._dm_inv_wp = from_torch(self._dm_inv, dtype=wp.mat33)
         self._volume_wp = from_torch(self._volume)
+        self._energy, self._gradient = _tet_energy, _tet_gradient
+        self._elastic = [self._volume_wp, self.mu, self.lam]  # what the kernels take besides the shape
+        if model.tet_lame is not None:
+            self._stiffness = (model.tet_lame * self._volume[:, None]).contiguous()
+            self._energy, self._gradient = _cell_energy, _cell_gradient
+            self._elastic = [from_torch(self._stiffness, dtype=wp.vec2)]
 
     @torch.no_grad()
     def evaluate(self, candidate, *args, **kwargs):
@@ -86,11 +138,10 @@ class TetEnergy:
         values = candidate.new_empty(len(self._tets_i32))
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(
-                _tet_energy,
+                self._energy,
                 len(self._tets_i32),
                 inputs=[
-                    (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, self._volume_wp,
-                    self.mu, self.lam, values,
+                    (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, *self._elastic, values,
                 ],
             )
         elastic = values.sum()
@@ -98,15 +149,15 @@ class TetEnergy:
         return value + elastic, terms
 
     @torch.no_grad()
+    @summed
     def gradient(self, candidate, *args, **kwargs):
         gradient = self.base.gradient(candidate, *args, **kwargs)
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(
-                _tet_gradient,
+                self._gradient,
                 len(self._tets_i32),
                 inputs=[
-                    (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, self._volume_wp,
-                    self.mu, self.lam, (gradient, wp.vec3),
+                    (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, *self._elastic, total(),
                 ],
             )
         return gradient

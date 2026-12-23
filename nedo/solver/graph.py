@@ -16,8 +16,11 @@ import warp as wp
 
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
+from ..nn.fused import FusedOptimizer
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
-from ..warp_utils import from_torch, stream_from_torch
+from ..warp_utils import from_torch, recording, stream_from_torch
+from .balance import EACH, LAST, Balance
+from .flight import OPENING
 
 # Status buffer layout shared between Python and captured Warp kernels.
 ITER_INDEX = wp.constant(0)
@@ -68,9 +71,17 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
             scale: wp.array[wp.vec3], positions: wp.array[wp.vec3], last_gradient: wp.array[wp.vec3],
             last_update: wp.array[wp.vec3], log_scale: wp.array[wp.vec3],
             status: wp.array[int], condition: wp.array[int], refresh: wp.array[int],
-            max_log_scale: float):
+            wanted: wp.array[int], running: wp.array[int], max_log_scale: float,
+            best: wp.array[wp.vec3], orders: wp.array[int], near: wp.array[int], beside: wp.array[int],
+            pushed: wp.array[wp.vec3], asked: wp.array[wp.vec3]):
     i = wp.tid()
-    last_update[i] = proposed[i] - previous[i]
+    if orders[0] != 0:  # the guard keeps this point (guard.py)
+        best[i] = previous[i]
+    move = proposed[i] - previous[i]
+    if pushed.shape[0] > 0 and wp.length_sq(pushed[i]) > 0.0:
+        # The network remembers its own share of the move, not that of the whole object (balance.py).
+        move -= wp.dot(move, asked[i]) / wp.max(wp.length_sq(asked[i]), 1.0e-30) * pushed[i]
+    last_update[i] = move
     last_gradient[i] = gradient[i]
     positions[i] = proposed[i]
     if i < log_scale.shape[0]:
@@ -84,12 +95,24 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
         status[ITER_INDEX] += 1
         status[_REFRESH] = refresh[0]
         condition[0] = wp.int32(status[ITER_INDEX] < status[_LIMIT] and status[_REFRESH] == 0)
+        running[0] = wp.int32(condition[0] != 0 and wanted[0] == 0)
+        if near[0] != 0:  # with whole objects (balance.py), so in the other loop
+            beside[0] = running[0]
+            running[0] = 0
+
+
+@wp.kernel
+def _is_due(status: wp.array[int], near: wp.array[int], due: wp.array[int]):
+    """Whether the time step got to its end, and ends with iterations that only move whole objects."""
+    due[0] = wp.int32(near[0] != 0 and status[_REFRESH] == 0 and status[ITER_INDEX] >= status[_LIMIT])
 
 
 @wp.kernel
 def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capacity: int,
                     vertex_rows: int, edge_rows: int, vertex_unbounded: bool, edge_unbounded: bool,
-                    safe: wp.array[int], status: wp.array[int], condition: wp.array[int]):
+                    safe: wp.array[int], status: wp.array[int], condition: wp.array[int],
+                    running: wp.array[int]):
+    running[0] = 1  # for the iterations after this refresh, if the outer loop goes on
     vt_total = summary[0]
     vt_max_row = summary[1]
     ee_total = summary[2]
@@ -117,7 +140,7 @@ def _remap_surface_ids(ids: wp.array[wp.int32], surface_ids: wp.array[wp.int32],
 @wp.kernel(enable_backward=False)
 def _predictor_init(refresh: wp.array[int], remaining: wp.array[int],
                     status: wp.array[int], cond: wp.array[int]):
-    remaining[0] = 7
+    remaining[0] = OPENING - 1
     cond[0] = wp.int32(refresh[0] != 0 and status[_REFRESH] == 0)
 
 
@@ -126,6 +149,13 @@ def _predictor_advance(refresh: wp.array[int], remaining: wp.array[int],
                        status: wp.array[int], cond: wp.array[int]):
     remaining[0] -= 1
     cond[0] = wp.int32(refresh[0] != 0 and remaining[0] > 0 and status[_REFRESH] == 0)
+
+
+@wp.kernel(enable_backward=False)
+def _predictor_again(remaining: wp.array[int], status: wp.array[int], cond: wp.array[int]):
+    """All moves anew, from where the objects flew to."""
+    remaining[0] = OPENING
+    cond[0] = wp.int32(status[_REFRESH] == 0)
 
 
 class IterationGraph:
@@ -138,7 +168,9 @@ class IterationGraph:
         self.cloth_stiffness = cloth_stiffness
         self.key = (body_stiffness, cloth_stiffness)
         self.network = solver.inference_network()
+        self.recorded_energy = solver.energy  # another one put in its place takes another graph
         self.resident = None
+        self.entered = False  # whether enter() took the state and no step has followed
         self.last_status = [0] * _STATUS_SIZE
 
         self._init_state(solver, state, control)
@@ -207,20 +239,31 @@ class IterationGraph:
         self.pair_counts = self.status[_VT_COUNT:_EE_COUNT + 1]
         self.condition = torch.ones(1, dtype=torch.int32, device=device)
         self.no_refresh = torch.zeros_like(self.condition)
+        self.wanted = torch.zeros_like(self.condition)  # new contact pairs, by the last iteration
+        self.running = torch.ones_like(self.condition)  # more iterations with the pairs at hand
         self.safe = torch.ones_like(self.condition)
         self.prepare_pending = torch.zeros_like(self.condition)
         self.finish_flag = torch.zeros_like(self.condition)
 
         self.status_wp = wp.from_torch(self.status)
         self.condition_wp = wp.from_torch(self.condition)
+        self.wanted_wp = wp.from_torch(self.wanted)
+        self.running_wp = wp.from_torch(self.running)
         self.safe_wp = wp.from_torch(self.safe)
+        self.none = torch.zeros((0, 3), device=device)
+        self.near, self.due = torch.zeros_like(self.condition), torch.zeros_like(self.condition)
+        self.near_wp, self.due_wp = wp.from_torch(self.near), wp.from_torch(self.due)
+        self.beside = torch.zeros_like(self.condition)  # more of those with whole objects
+        self.beside_wp = wp.from_torch(self.beside)
         self.prepare_pending_wp = wp.from_torch(self.prepare_pending)
         self.finish_flag_wp = wp.from_torch(self.finish_flag)
 
-        if solver.config.initialization != "inertial" and solver.model.config.gravity != 0.0 and solver.dat is not None:
+        if solver.config.initialization != "inertial" and solver.dat is not None:
             self.pred_remaining = torch.zeros_like(self.condition)
             self.pred_cond = torch.zeros_like(self.condition)
-            self.pred_target = torch.empty_like(state.positions)
+            # Without gravity both are the same.
+            self.pred_target = torch.empty_like(state.positions) if solver.model.config.gravity != 0.0 else self.state.inertial
+            self.flight = solver.take_flight()
             self.pred_remaining_wp = wp.from_torch(self.pred_remaining)
             self.pred_cond_wp = wp.from_torch(self.pred_cond)
         else:
@@ -249,22 +292,27 @@ class IterationGraph:
             )
         else:
             self.query = None
+        self.balance = None if self.query is None else Balance.of(solver)
         self.no_cloth_contact = solver.dat is None and solver.model.config.cloth_contact_stiffness == 0.0
         self.prepare_in_graph = (self.query is not None and solver.config.reuse_contacts) or self.no_cloth_contact
 
     def _capture_graph(self, state, control):
         device = state.positions.device
         self.load(state, control)
+        bodies = self.solver.bodies
+        kept = None if bodies is None else bodies.save()
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         warp_stream = stream_from_torch(stream)
         with torch.cuda.stream(stream), wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False):
             self._warmup(state, control)
         torch.cuda.current_stream(device).wait_stream(stream)
+        if bodies is not None:
+            bodies.load(kept)
         # Private pool keeps temporary allocations valid across conditional captures.
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
-        with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
+        with (recording(self, self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=warp_stream, external=True)
             try:
@@ -275,6 +323,9 @@ class IterationGraph:
 
     def _launch_finish(self):
         state = self.state
+        if self.solver.bodies is not None:
+            self.solver.bodies.finish(self.solver.model.config.dt, self.status_wp, self.finish_flag_wp,
+                                      int(self.solver.config.iterations))
         wp.launch(
             _maybe_finish,
             len(state.positions),
@@ -295,10 +346,18 @@ class IterationGraph:
             self.refit_body()
             self.prepare()
             if self.pred_target is not None:
+                self._look_far()
+                self._plan()
+                self._fly()
                 self._predictor_step()
         self.snapshot_source = None
         self.load(state, control)
         self.iteration()
+        if self.balance is not None:
+            self._start()
+            self.iteration(True)
+            self.whole_objects()
+            self._launch_due()
         if self.query is not None:
             self.refresh()
         self.finish_flag.zero_()
@@ -312,16 +371,94 @@ class IterationGraph:
             # the contact query itself runs inside `prepare` only when `prepare_pending == 1`.
             self.refit_body()
             wp.capture_if(self.prepare_pending_wp, self.prepare, stream=warp_stream)
-        wp.capture_while(self.condition_wp, self.iteration, stream=warp_stream)
+        if self.query is None:
+            wp.capture_while(self.condition_wp, self.iteration, stream=warp_stream)
+        else:
+            self.running.fill_(1)
+            wp.capture_while(self.condition_wp, self._iterate_and_refresh, stream=warp_stream)
+            if self.balance is not None:
+                self._launch_due()
+                wp.capture_if(self.due_wp, lambda: [self.whole_objects() for _ in range(LAST)], stream=warp_stream)
         self._launch_finish()
+
+    def _iterate_and_refresh(self):
+        # Asking after every iteration whether to refresh would cost as much as two kernels, and
+        # few steps need it. So the inner loop runs until a refresh is wanted or the step is done.
+        if self.balance is not None:
+            self._start()
+        wp.capture_while(self.running_wp, self.iteration)
+        if self.balance is not None:
+            wp.capture_while(self.beside_wp, self._with_whole_objects)
+        wp.capture_if(self.wanted_wp, self.refresh)
+
+    def _with_whole_objects(self):
+        self.iteration(True)
+        for _ in range(EACH - 1):
+            wp.capture_if(self.beside_wp, self.iteration)
+
+    def _start(self):
+        """Which iterations come next: whether objects that ask for it are near each other."""
+        self.balance.start(self.solver, self.state.candidate, self.state.velocity, self.body, self.pairs, self.pair_counts,
+                           self.near_wp, self.running_wp, self.beside_wp)
+
+    def _launch_due(self):
+        wp.launch(_is_due, 1, inputs=[self.status_wp, self.near_wp, self.due_wp])
+
+    def whole_objects(self):
+        """An iteration without the network that moves each free object as a whole (balance.py)."""
+        state, solver = self.state, self.solver
+        gradient = self.energy.gradient(
+            state.candidate, state.inertial, state.positions, self.body, cloth_pairs=self.pairs,
+            pair_counts=self.pair_counts, body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness,
+            reference=self.snapshot.reference)
+        self.balance.step(solver, state.candidate, state.positions, gradient, self.body, self.snapshot, self.pair_counts, self.wanted)
+        wp.capture_if(self.wanted_wp, self.refresh)
 
     def mark_resident(self, state):
         self.resident = (state, state.frame)
+
+    def enter(self, state):
+        """Start from a state that has made no step yet: its contacts are found here, the rest is up to
+        prepare() at the next replay. If they do not fit, no step is made and the next batch reports an
+        overflow, so the host need not wait for the answer now. Returns whether this graph keeps states."""
+        if not self.prepare_in_graph or self.query is None or self.query_source is not self.solver.detector.captured_query:
+            return False
+        self._fit_balance()
+        mine, start = self.state, self.solver.network.initial_history(state.positions[None])
+        torch._foreach_copy_(
+            [mine.positions, mine.candidate, mine.velocity, mine.previous_velocity,
+             mine.history.last_gradient, mine.history.last_update, mine.history.log_scale],
+            [state.positions, state.positions, state.velocity, state.velocity,
+             start.last_gradient, start.last_update, start.log_scale])
+        if self.solver.body_query is not None:
+            self.solver.body_query.invalidate_cache(self.body_prev_faces)
+        stream = stream_from_torch(torch.cuda.current_stream(state.positions.device))
+        with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
+            self._find_contacts()
+            self.pair_counts.mul_(self.safe)  # none of too many
+            self.pack_snapshot()
+        self.status[_OVERFLOW].zero_()
+        self.snapshot_source, self.entered = None, True
+        self.mark_resident(state)
+        return True
+
+    def first_step(self, idx):
+        """What _reset_step_status is told of step idx of a batch. After enter() the first one is not the
+        first: it then looks at whether the contacts fitted."""
+        entered, self.entered = self.entered, False
+        return int(idx == 0 and not entered)
+
+    def found(self):
+        """The contact pairs it has now, for checks."""
+        vt_count, ee_count = self.pair_counts.tolist()
+        return ContactPairs(self.pairs.vertex_ids[:vt_count], self.pairs.face_ids[:vt_count],
+                            self.pairs.edge_a[:ee_count], self.pairs.edge_b[:ee_count])
 
     def is_resident(self, state, key):
         return (
             self.prepare_in_graph
             and self.key == key
+            and self.recorded_energy is self.solver.energy
             and self.resident is not None
             and self.resident[0] is state
             and self.resident[1] == state.frame
@@ -330,6 +467,8 @@ class IterationGraph:
 
     def fits(self, snapshot):
         if self.query is not None and self.query_source is not self.solver.detector.captured_query:
+            return False
+        if self.recorded_energy is not self.solver.energy:
             return False
         return all(src.numel() <= dst.numel() for src, dst in zip(snapshot.contacts.tensors(), self.pairs.tensors()))
 
@@ -363,7 +502,13 @@ class IterationGraph:
             sources.append(attachment_targets)
         torch._foreach_copy_(targets, sources)
 
+    def _fit_balance(self):
+        if self.balance is not None and not self.balance.current:
+            self.balance.fit(self.solver)
+
     def load(self, state, control):
+        self.entered = False
+        self._fit_balance()
         targets = [
             self.state.positions,
             self.state.velocity,
@@ -410,20 +555,10 @@ class IterationGraph:
         state = self.state
         solver = self.solver
         control = self.control
+        state.history.log_scale.copy_(solver.open_log_scale(state.positions, state.history.log_scale))
         if solver.prescribe_pins and solver.has_pins:
             state.positions[solver.pin_indices] = control.pin_targets
-        if solver.body_query is not None:
-            cull_radius = max(0.05, solver.model.config.body_contact_radius + solver.config.query_radius)
-            solver.body_query.query_into(
-                state.positions,
-                control.body_next,
-                control.body_current,
-                self.body,
-                max_dist=1.0e8,
-                cull_radius=cull_radius,
-                prev_faces=self.body_prev_faces,
-                refit=False,
-            )
+        self._find_obstacles(state.positions)
         if solver.dat is None:
             solver.predict(state, control, inertial_out=state.inertial, target_out=state.candidate)
             self.status[_REFRESH:_REFRESH + 1].zero_()
@@ -433,8 +568,10 @@ class IterationGraph:
         self.status[_REFRESH:_REFRESH + 1].zero_()
         target = state.inertial if self.pred_target is None else self.pred_target
         solver.predict(state, control, inertial_out=state.inertial, target_out=target)
+        if solver.bodies is not None:
+            solver.bodies.begin(solver.model.config, [state.inertial] + ([] if target is state.inertial else [target]))
         projection = solver.dat.project(
-            self.snapshot, target, state.positions, pair_counts=self.pair_counts,
+            self.snapshot, target, state.positions, pair_counts=self.pair_counts, bodies=solver.bodies,
         )
         state.candidate.copy_(projection.positions)
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
@@ -449,13 +586,50 @@ class IterationGraph:
                     self.pred_cond_wp,
                 ],
             )
+            wp.capture_if(self.pred_cond_wp, self._look_far)
             wp.capture_while(self.pred_cond_wp, self._predictor_step)
         self.condition.copy_(1 - self.status[_REFRESH:_REFRESH + 1])
         self.prepare_pending.zero_()
 
+    def _find_obstacles(self, positions, moves=0):
+        """The nearest point of each obstacle to every point, at least as far as that gets in so many moves."""
+        solver, control = self.solver, self.control
+        if solver.body_query is None:
+            return
+        solver.body_query.query_into(
+            positions,
+            control.body_next,
+            control.body_current,
+            self.body,
+            max_dist=1.0e8,
+            cull_radius=max(0.05, solver.model.config.body_contact_radius + solver.config.query_radius,
+                            solver.model.config.body_contact_radius + moves * getattr(solver.dat, "radius", 0.0)),
+            prev_faces=self.body_prev_faces,
+            refit=False,
+        )
+
+    def _look_far(self):
+        self.flight.look(self.state.positions, self.pred_target)
+        wp.capture_if(self.flight.far_wp, self._plan)
+
+    def _plan(self):
+        self.flight.plan(self.state.positions, self.pred_target)
+        wp.capture_if(self.flight.flies_wp, self._fly)
+
+    def _fly(self):
+        """Whole objects have far to go (flight.py)."""
+        state = self.state
+        self.flight.fly(state.positions, state.inertial, self.pred_target, state.candidate)
+        self._find_obstacles(state.candidate, OPENING + self.solver.config.iterations)
+        self.refresh()
+        wp.launch(_predictor_again, 1, inputs=[self.pred_remaining_wp, self.status_wp, self.pred_cond_wp])
+
     def _predictor_step(self):
+        if self.solver.bodies is not None:
+            self.solver.bodies.go_on()
         projection = self.solver.dat.project(
             self.snapshot, self.pred_target, self.state.candidate, pair_counts=self.pair_counts,
+            bodies=self.solver.bodies,
         )
         self.state.candidate.copy_(projection.positions)
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
@@ -470,7 +644,8 @@ class IterationGraph:
             ],
         )
 
-    def iteration(self):
+    def iteration(self, beside=False):
+        """beside: with a step of whole objects on top of the network's (balance.py)."""
         state = self.state
         control = self.control
         solver = self.solver
@@ -486,17 +661,39 @@ class IterationGraph:
             cloth_stiffness=self.cloth_stiffness,
             reference=self.snapshot.reference,
         )
+        judged = isinstance(self.network, FusedOptimizer)
         update, history = self.network(
             gradient=gradient[None],
             history=state.history,
             pinned=solver.model.pinned,
             graph=solver.graph,
+            most_cut=solver.most_cut,
+            **(dict(guard=solver.guard, clock=self.status) if judged else {}),
         )
-        proposal = solver.constrain(current + update[0], control)
+        # Without pins the limiter adds the update itself, or goes back to the guard's best point:
+        # that saves a launch.
+        relative = solver.dat is not None and not solver.has_pins
+        if relative:
+            if not judged:
+                solver.guard.judge(self.network, state.history, history, solver.model.pinned, self.status)
+            proposal = update[0]
+            if solver.bodies is not None or beside:
+                proposal = proposal.clone()  # what the network remembers of its update stays without them
+        else:
+            proposal = solver.guard.propose(self.network, state.history, history, update[0], current,
+                                            solver.model.pinned, self.status, judged=judged)
+            proposal = solver.constrain(proposal, control)
+        if beside:
+            self.balance.beside(solver, current, state.positions, gradient, self.body, self.pairs, self.pair_counts,
+                                update[0], proposal, relative)
+        elif solver.bodies is not None:
+            solver.bodies.solve(solver, current, state.positions, gradient, self.body, self.pairs, self.pair_counts,
+                                proposal, relative=relative)
         refresh = self.no_refresh
         if solver.dat is not None:
             projection = solver.dat.project(
-                self.snapshot, proposal, current, pair_counts=self.pair_counts,
+                self.snapshot, proposal, current, pair_counts=self.pair_counts, refresh_out=self.wanted,
+                relative=relative, guard=solver.guard, bodies=solver.bodies,
             )
             proposal = projection.positions
             refresh = projection.needs_refresh
@@ -518,12 +715,18 @@ class IterationGraph:
         wp.launch(
             _accept,
             len(current),
-            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
+            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh),
+                    self.wanted_wp, self.running_wp, float(max_log_scale), solver.guard.best_wp,
+                    solver.guard.orders_wp, self.near_wp, self.beside_wp,
+                    from_torch(self.balance.move if beside else self.none, dtype=wp.vec3),
+                    from_torch(self.balance.asked if beside else self.none, dtype=wp.vec3)],
         )
-        if self.query is not None:
-            wp.capture_if(wp.from_torch(refresh), self.refresh)
 
     def refresh(self):
+        self._find_contacts()
+        wp.capture_if(self.safe_wp, self.pack_snapshot)
+
+    def _find_contacts(self):
         if self.surface_ids is not None:
             torch.index_select(self.state.candidate, 0, self.surface_ids, out=self.query.positions)
         else:
@@ -543,9 +746,9 @@ class IterationGraph:
                 self.safe_wp,
                 self.status_wp,
                 self.condition_wp,
+                self.running_wp,
             ],
         )
-        wp.capture_if(self.safe_wp, self.pack_snapshot)
 
     def _pack_slot(self, slot, sources, targets):
         pack[(triton.cdiv(slot.counts.numel(), 4),)](
@@ -601,7 +804,7 @@ class IterationGraph:
                         self.condition_wp,
                         self.solver.config.iterations,
                         do_finish,
-                        int(idx == 0),
+                        self.first_step(idx),
                     ],
                 )
             self.graph.replay()

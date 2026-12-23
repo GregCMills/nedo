@@ -7,18 +7,25 @@ Pipeline per solver iteration (batch size 1):
                  + output_norm, accumulate fixed-point mean pool, and compute direction head.
 4. fused_finish: run scale_head on pooled features, update log_scale, and scale direction -> update.
 """
+from concurrent.futures import ThreadPoolExecutor
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 from ..state import History
+from . import network as learned
 
 WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
 INV_SQRT2 = tl.constexpr(0.7071067811865476)
 POOL_SCALE = tl.constexpr(4294967296.0)  # 2**32 fixed-point for deterministic atomic_add
+MOVE_SCALE = tl.constexpr(1099511627776.0)  # 2**40, for the sums that `_tied` needs
+SQUARES = tl.constexpr(96)  # their places in POOL, behind the pooled features: squares by axis
+FOURTHS = tl.constexpr(100)  # and fourth powers, 4 further as in `fused_update`
 MIN_LOG_SCALE = tl.constexpr(-20.0)
+SHRINK = tl.constexpr(-1.3862943611198906)  # log(0.25), as in solver/guard.py
 
 
 @triton.jit
@@ -55,7 +62,10 @@ def _gelu(x):
     return 0.5 * x * (1.0 + libdevice.erf(x * INV_SQRT2))
 
 
-@triton.jit
+# Triton compiles a kernel anew for every value of a constexpr, and for whole numbers that 16 divides or not,
+# which takes seconds each time. So nothing that counts vertices may be either: a scene would wait for it
+# at its first run, and at every new size of its mesh.
+@triton.jit(do_not_specialize=("N",))
 def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
@@ -68,16 +78,19 @@ def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.const
     tl.store(RAW + at, raw, mask)
     peak = tl.max(tl.max(tl.abs(raw), 1), 0)
     scaled = raw / tl.where(peak > 0, peak, 1.0)
-    tl.store(STAT + pid, peak)
-    tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
-    tl.store(STAT + 2 * PARTS + pid, tl.sum(free.to(tl.float32), 0))
+    if pid < PARTS:  # behind them there is only spare room
+        tl.store(STAT + pid, peak)
+        tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
+        tl.store(STAT + 2 * PARTS + pid, tl.sum(free.to(tl.float32), 0))
     if pid == 0:
         tl.store(POOL + tl.arange(0, 128), tl.zeros((128,), tl.int64))
 
 
-@triton.jit
-def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V, N, NPARTS,
+@triton.jit(do_not_specialize=("N", "NPARTS"))
+def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V, BLOCK_DEGREE, N, NPARTS,
                  PARTS: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
+    if tl.load(BLOCK_DEGREE + tl.program_id(0)) == 0:  # nothing but spare room (solver/room.py)
+        return
     part = tl.arange(0, PARTS)
     peaks = tl.load(STAT + part, part < NPARTS, 0.0)
     squares = tl.load(STAT + PARTS + part, part < NPARTS, 0.0)
@@ -119,18 +132,20 @@ def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V,
     tl.store(V + rows[:, None] * 96 + cb[None, :], hb.to(V.dtype.element_ty))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("N", "PADDED"))
 def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2, POOL, DIRECTION, PIN, N,
-                 PADDED: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
+                 PADDED, BM: tl.constexpr, EPS: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
     ca = tl.arange(0, 64)
     cb = 64 + tl.arange(0, 32)
     dtype = W3.dtype.element_ty
+    deg_limit = tl.load(BLOCK_DEGREE + pid)
+    if deg_limit == 0:
+        return
 
     ma = tl.zeros((BM, 64), tl.float32)
     mb = tl.zeros((BM, 32), tl.float32)
-    deg_limit = tl.load(BLOCK_DEGREE + pid)
     for slot in range(deg_limit):
         source = tl.load(NEIGHBORS + slot * PADDED + rows)
         ma += tl.load(V + source[:, None] * 96 + ca[None, :]).to(tl.float32)
@@ -169,22 +184,75 @@ def fused_update(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, 
     direction = libdevice.tanh(_linear(ua, ub, D2, BD2, 0, 16, 16))
     dcol = tl.arange(0, 16)
     tl.store(DIRECTION + rows[:, None] * 4 + dcol[None, :], direction, mask=(dcol < 4)[None, :])
+    # Columns 4 to 6 repeat the move, so that one addition serves the squares and the fourth powers.
+    moved = tl.where(keep, direction * direction, 0.0)
+    moved = tl.where((dcol < 4)[None, :], moved, moved * moved)
+    tl.atomic_add(POOL + SQUARES + dcol, (tl.sum(moved, 0) * MOVE_SCALE).to(tl.int64), mask=(dcol < 7) & (dcol != 3))
 
 
 @triton.jit
-def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, STAT, N, NPARTS,
-                 PARTS: tl.constexpr, ROWS: tl.constexpr):
+def _tied(log_scale, squares, fourths, LEAST_MOVE, most_cut):
+    """`network.tied_scale`, from the sums that `fused_update` left in POOL. Moves below 6e-4 may round
+    to nothing in the fourth powers. most_cut makes that harmless: so small, they reach it anyway."""
+    size = tl.sqrt(fourths / tl.maximum(squares, 1.0))
+    cut = tl.maximum(tl.log(tl.maximum(size / LEAST_MOVE, 1e-30)), -most_cut)
+    return log_scale + tl.where(squares > 0, tl.minimum(cut, 0.0), 0.0)
+
+
+@triton.jit
+def _watch(size, before, wanted, SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT):
+    """solver/guard.py's `_judge`, in the kernel that has the force and the step size at hand: a
+    launch of its own cost 3 to 5% of a time step. Returns the step size to go on with."""
+    done = tl.load(CLOCK)
+    first, best, floor = tl.load(SIZES), tl.load(SIZES + 1), tl.load(SIZES + 2)
+    start = (done == 0) | (best < 0.0)
+    last = done + 1 >= tl.load(CLOCK + 2)
+    # Written so that a force that is not a number goes back too.
+    fine = start | (size <= tl.where(last, 0.5 * LIMIT, LIMIT) * best) | (size <= tl.maximum(first, floor))
+    keep = start | (fine & (size < best))
+    col = tl.arange(0, 4)
+    scale = tl.load(BEST_SCALE + col, col < 3, 0.0)
+    scale = tl.where(keep, before, tl.where(fine, scale, scale + SHRINK))
+    acted = tl.where(start, 0, tl.load(ORDERS + 2))
+    back = 1 - fine.to(tl.int32)
+    tl.store(BEST_SCALE + col, scale, col < 3)
+    tl.store(SIZES, tl.where(start, size, first))
+    tl.store(SIZES + 1, tl.where(keep, size, best))
+    tl.store(COUNTS, tl.load(COUNTS) + back * (1 - acted))
+    tl.store(COUNTS + 1, tl.load(COUNTS + 1) + back * last.to(tl.int32))
+    tl.store(ORDERS, keep.to(tl.int32))
+    tl.store(ORDERS + 1, back)
+    tl.store(ORDERS + 2, tl.maximum(acted, back))
+    return tl.where(fine, wanted, scale)
+
+
+@triton.jit(do_not_specialize=("N", "NPARTS"))
+def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, STAT, LEAST_MOVE, MOST_CUT, N, NPARTS,
+                 SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT,
+                 PARTS: tl.constexpr, ROWS: tl.constexpr, WATCH: tl.constexpr):
     part = tl.arange(0, PARTS)
     free = tl.maximum(tl.sum(tl.load(STAT + 2 * PARTS + part, part < NPARTS, 0.0), 0), 1.0)
     k = tl.arange(0, 128)
-    pooled = tl.load(POOL + k).to(tl.float32) * (1.0 / POOL_SCALE) / free
+    sums = tl.load(POOL + k).to(tl.float32)
+    pooled = sums * (1.0 / POOL_SCALE) / free
     y = _silu(tl.sum(pooled[:, None] * tl.load(S1 + k[:, None] * 128 + k[None, :]), 0) + tl.load(BS1 + k))
     col = tl.arange(0, 4)
     z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
-    log_scale = tl.maximum(tl.load(LS + col, col < 3, 0.0) + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
+    before = tl.load(LS + col, col < 3, 0.0)
+    log_scale = tl.maximum(before + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
     pid = tl.program_id(0)
     if pid == 0:
-        tl.store(LS_NEW + col, log_scale, col < 3)
+        at = k[:, None] - col[None, :]
+        squares = tl.sum(tl.where(at == SQUARES, sums[:, None], 0.0), 0)
+        fourths = tl.sum(tl.where(at == FOURTHS, sums[:, None], 0.0), 0)
+        opened = tl.maximum(_tied(log_scale, squares, fourths, LEAST_MOVE, tl.load(MOST_CUT)), MIN_LOG_SCALE)
+        if WATCH:
+            peaks = tl.load(STAT + part, part < NPARTS, 0.0)
+            shares = tl.load(STAT + PARTS + part, part < NPARTS, 0.0)
+            size = tl.sqrt(tl.sum(shares * peaks * peaks, 0) / free)
+            opened = _watch(size, before, opened,
+                            SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT)
+        tl.store(LS_NEW + col, opened, col < 3)
     rows = pid * ROWS + tl.arange(0, ROWS)
     mask = (rows < N)[:, None] & (col < 3)[None, :]
     direction = tl.load(DIRECTION + rows[:, None] * 4 + col[None, :], mask, 0.0)
@@ -209,6 +277,33 @@ def _pack_bias(linear, device, *, size=None, norm=None):
     return out.float()
 
 
+def division(vertices):
+    """How the vertices are divided among the GPU's threads: how many go to a block of the network and its
+    warps, how many to a part of the sums over all, and of how many parts those are added. The last digit of
+    a sum of floats depends on it."""
+    block, warps = (32, 2) if vertices < 12000 else (64, 4)
+    rows = max(64, triton.next_power_of_2(triton.cdiv(vertices, 256)))
+    return block, warps, rows, triton.next_power_of_2(triton.cdiv(vertices, rows))
+
+
+def most_vertices(divided):
+    """How many vertices the division for this many can hold."""
+    _, _, rows, parts = division(divided)
+    return rows * parts
+
+
+def _compile(kernels):
+    """Compile those that are not in Triton's cache yet, side by side: a scene that is run for the first time on
+    a machine waits for them. Without this each would be compiled when it is launched, one after the other."""
+    try:
+        from triton.runtime._async_compile import AsyncCompileMode
+    except ImportError:  # not a public part of Triton
+        return
+    with ThreadPoolExecutor(len(kernels)) as pool, AsyncCompileMode(pool):
+        for kernel, grid, options, inputs in kernels:
+            kernel.warmup(*inputs, grid=grid, **options)
+
+
 class FusedOptimizer:
     """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1)."""
 
@@ -216,11 +311,17 @@ class FusedOptimizer:
     def supports(network) -> bool:
         return network.width == WIDTH and network.depth == 1
 
-    def __init__(self, network, graph, vertices):
-        device = graph.row_ptr.device
+    def __init__(self, network, graph, vertices, degree=None, like=None, divided=None):
+        """degree: neighbours of a vertex to have room for, with graph None. load() then gives the mesh.
+        divided: the number of vertices to choose the division among the GPU's threads by, if not all: those
+        without the spare ones. like: another one, whose division to take over. Two with the same division and
+        the same vertices give the same results to the bit, whatever room they have."""
+        device = network.input_encoder[0].weight.device
         if not self.supports(network):
             raise ValueError("fused inference requires width=96 and depth=1")
-        block, warps = (32, 2) if vertices < 12000 else (64, 4)
+        block, warps, rows, parts = (division(divided or vertices) if like is None else
+                                     (like.block, like.warps, like.stat_rows, like.parts_padded))
+        self.compiled = False
         self.vertices = vertices
         self.block = block
         self.warps = warps
@@ -252,36 +353,78 @@ class FusedOptimizer:
         self.bd1 = _pack_bias(direction[0], device, norm=out_norm)
         self.d2 = _pack_weight(direction[2], device, columns=16)
         self.bd2 = _pack_bias(direction[2], device, size=16)
+        self.d2[:, 4:7], self.bd2[4:7] = self.d2[:, :3].clone(), self.bd2[:3].clone()  # for the sums in `fused_update`
         self.s1 = _pack_weight(scale[0], device, columns=128, rows=128, scale=out_norm.weight, out_dtype=torch.float32)
         self.bs1 = _pack_bias(scale[0], device, size=128, norm=out_norm)
         self.s2 = _pack_weight(scale[2], device, columns=4, rows=128, out_dtype=torch.float32)
         self.bs2 = _pack_bias(scale[2], device, size=4)
 
         self.padded = padded
-        counts = graph.row_ptr[1:] - graph.row_ptr[:-1]
-        degree = max(int(counts.max()), 1)
-        # Coalesced SoA neighbor table (degree, padded) + per-block max degree to skip padded slots.
-        self.neighbors = torch.full((degree, padded), padded, dtype=torch.int32, device=device)
-        rows = torch.repeat_interleave(torch.arange(vertices, device=device), counts)
-        slots = torch.arange(len(rows), device=device) - graph.row_ptr[rows]
-        self.neighbors[slots, rows] = graph.neighbors.to(torch.int32)
-        padded_counts = torch.zeros(padded, dtype=torch.int32, device=device)
-        padded_counts[:vertices] = counts.to(torch.int32)
-        self.block_degree = padded_counts.view(-1, block).amax(dim=1).clamp_min(1).contiguous()
+        # Coalesced SoA neighbor table (degree, padded) + per-block max degree to skip padded slots. Blocks
+        # of vertices without any neighbour, not even themselves, are left out altogether.
+        if graph is not None:
+            degree = max(int((graph.row_ptr[1:] - graph.row_ptr[:-1]).max()), 1)
+        self.neighbors = torch.empty((degree, padded), dtype=torch.int32, device=device)
+        self.block_degree = torch.empty(padded // block, dtype=torch.int32, device=device)
         self.inverse_degree = torch.ones(padded, device=device)
-        self.inverse_degree[:vertices] = 1 / counts.clamp_min(1)
-
-        self.stat_rows = max(64, triton.next_power_of_2(triton.cdiv(vertices, 256)))
-        self.parts = triton.cdiv(vertices, self.stat_rows)
-        self.parts_padded = triton.next_power_of_2(self.parts)
+        self.stat_rows, self.parts_padded = rows, parts
+        self.launched = triton.cdiv(vertices, rows)
+        self.parts = min(self.launched, parts)
         self.stat = torch.zeros(3 * self.parts_padded, device=device)
         self.h0 = torch.zeros(padded, WIDTH, dtype=torch.float16, device=device)
         # Extra zero row at index `padded` acts as a sentinel for padded neighbor slots.
         self.v = torch.zeros(padded + 1, WIDTH, dtype=torch.float16, device=device)
         self.pool = torch.zeros(128, dtype=torch.int64, device=device)
         self.direction = torch.zeros(padded, 4, device=device)
+        self.most_cut = torch.full((1,), learned.MOST_CUT, device=device)
+        if graph is not None:
+            self._fill(graph)
 
-    def __call__(self, *, gradient, history, pinned, graph):
+    def _fill(self, graph):
+        vertices, device = self.vertices, self.neighbors.device
+        counts = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        rows = torch.repeat_interleave(torch.arange(vertices, device=device), counts)
+        slots = torch.arange(len(rows), device=device) - graph.row_ptr[rows]
+        self.neighbors.fill_(self.padded)
+        self.neighbors[slots, rows] = graph.neighbors.to(torch.int32)
+        self._count(counts)
+
+    def _count(self, counts):
+        padded_counts = torch.zeros(self.padded, dtype=torch.int32, device=counts.device)
+        padded_counts[:self.vertices] = counts.to(torch.int32)
+        self.block_degree.copy_(padded_counts.view(-1, self.block).amax(dim=1))
+        self.direction.zero_()  # stays so in blocks that are left out
+        self.inverse_degree[:self.vertices] = 1 / counts.clamp_min(1)
+
+    @torch.no_grad()
+    def load(self, sources, targets, used=None):
+        """Take another mesh of as many vertices, by the pairs of vertices it joins, in any order and as often
+        as they come. Captured CUDA graphs follow. The same table as from the MeshGraph of those pairs, made
+        without a list whose length the host would have to wait for. Returns the most neighbours a vertex
+        has, as a tensor: if that is more than len(self.neighbors), they did not fit.
+
+        used: how many vertices are not spare room. Those behind them count as having no neighbours, so that
+        their blocks are left out, that of the idle vertex too, which spare cells and edges name."""
+        n, (depth, width) = self.vertices, self.neighbors.shape
+        # By vertex, then neighbour, itself last.
+        key = (targets * (n + 1) + torch.where(sources == targets, n, sources)).sort().values
+        first = torch.ones_like(key, dtype=torch.bool)
+        first[1:] = key[1:] != key[:-1]
+        targets, sources = key // (n + 1), key % (n + 1)
+        sources = torch.where(sources == n, targets, sources)
+        counts = key.new_zeros(n).index_add_(0, targets, first.long())
+        if used is not None:
+            counts[used:].zero_()
+        slots = first.cumsum(0) - 1 - (counts.cumsum(0) - counts)[targets]
+        # Repeated pairs go to one entry past the table's end.
+        table = self.neighbors.new_full((depth * width + 1,), width)
+        table[torch.where(first, slots.clamp_max(depth - 1) * width + targets, depth * width)] = sources.to(torch.int32)
+        self.neighbors.copy_(table[:-1].view(depth, width))
+        self._count(counts)
+        return counts.max()
+
+    def __call__(self, *, gradient, history, pinned, graph, most_cut=None, guard=None, clock=None):
+        """most_cut: one number on the GPU, as in `network.tied_scale`. Captured CUDA graphs follow it. guard, clock: judge the step on the way (solver/guard.py); then the solver need not."""
         if gradient.shape[0] != 1:
             raise ValueError(f"fused inference requires batch size 1, got {gradient.shape[0]}")
         n = self.vertices
@@ -289,19 +432,28 @@ class FusedOptimizer:
         update = torch.empty_like(gradient)
         log_scale = torch.empty_like(history.log_scale)
         pinned_u8 = pinned.view(torch.uint8)
-        fused_reduce[(self.parts,)](
-            gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded,
-            self.stat_rows, num_warps=4)
-        fused_encode[(triton.cdiv(n, self.block),)](
-            raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
-            self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, n, self.parts,
-            self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
-        fused_update[(triton.cdiv(n, self.block),)](
-            self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
-            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction,
-            pinned_u8, n,
-            self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
-        fused_finish[(triton.cdiv(n, 512),)](
-            self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
-            update, log_scale, self.stat, n, self.parts, self.parts_padded, 512, num_warps=4)
+        blocks = (triton.cdiv(n, self.block),)
+        kernels = (
+            (fused_reduce, (self.launched,), dict(num_warps=4), (
+                gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded, self.stat_rows)),
+            (fused_encode, blocks, dict(num_warps=self.warps, num_stages=1), (
+                raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
+                self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v,
+                self.block_degree, n, self.parts, self.parts_padded, self.block, self.eps)),
+            (fused_update, blocks, dict(num_warps=self.warps, num_stages=1), (
+                self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
+                self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction,
+                pinned_u8, n, self.padded, self.block, self.eps)),
+            (fused_finish, (triton.cdiv(n, 512),), dict(num_warps=4), (
+                self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
+                update, log_scale, self.stat, learned.LEAST_MOVE,
+                self.most_cut if most_cut is None else most_cut, n, self.parts,
+                *(guard.buffers(clock) if guard is not None else (*[self.stat] * 5, 0.0)),
+                self.parts_padded, 512, guard is not None)),
+        )
+        if not self.compiled:
+            _compile(kernels)
+            self.compiled = True
+        for kernel, grid, options, inputs in kernels:
+            kernel[grid](*inputs, **options)
         return update, History(raw, update, log_scale)

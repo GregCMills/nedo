@@ -2,6 +2,7 @@ import torch
 import warp as wp
 
 from ..collision.body import triangle_closest_point
+from ..sums import Forces, Sum, add_force
 from ..warp_utils import warp_stream
 
 wp.set_module_options({"enable_backward": False})
@@ -361,7 +362,7 @@ def _cross_contact_gradient(
     smoothing: float,
     edge_epsilon: float,
     stride: int,
-    output: wp.array[wp.vec3],
+    forces: Forces,
 ):
     if bucket_ends.shape[0] >= 32:
         if bucket_radius > 0.0:
@@ -383,7 +384,7 @@ def _cross_contact_gradient(
         if active:
             for corner in range(4):
                 if ids[corner] < cloth_vertices:
-                    wp.atomic_add(output, ids[corner], weights[corner] * force)
+                    add_force(forces, ids[corner], weights[corner] * force)
         pair += stride
 
 
@@ -444,6 +445,8 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
         if not hasattr(joint, "_cross_drift_stats"):
             joint._cross_drift_stats = torch.zeros(8, dtype=torch.int32, device=cloth.device)
             joint._cross_empty_i32 = torch.empty(0, dtype=torch.int32, device=cloth.device)
+        if not hasattr(joint, "_cross_sum"):
+            joint._cross_sum = Sum(len(cloth), cloth.device)
         bends_arg = bends if use_buckets else joint._cross_empty_i32
         with wp.ScopedStream(st, sync_enter=False, sync_exit=False):
             if b_rad > 0.0 and not precomputed_drift:
@@ -473,9 +476,10 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
                 model.config.friction_eps * model.config.dt,
                 joint.solver_config.edge_eps,
                 launch_n,
-                (output, wp.vec3),
+                joint._cross_sum.forces,
             ]
             joint.pressure_launcher.launch(_cross_contact_gradient, launch_n, inputs)
+            joint._cross_sum.add_to(output)
         return output
 
     output = cloth.new_zeros(count)

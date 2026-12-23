@@ -5,6 +5,7 @@ import triton
 
 from ..config import SolverConfig
 from ..state import ContactPairs
+from ..warp_utils import recording
 from .counting import CountingEngine
 from .hash_kernels import (
     grid_centers_extent,
@@ -174,7 +175,7 @@ class GridQuery:
             self.counting = CountingEngine(
                 positions, faces, edges, model.vertex_triangle_filter, model.edge_edge_filter,
                 radius, epsilon, (vt_cap, ee_cap), getattr(model, "cloth_counts", None),
-                cached_filters=cached_filters,
+                cached_filters=cached_filters, live=getattr(detector, "live", None),
             )
             if cached_filters is None:
                 detector._counting_filters = (self.counting.vt_flt, self.counting.ee_flt)
@@ -188,7 +189,7 @@ class GridQuery:
                 self.calculate()
             torch.cuda.current_stream(device).wait_stream(stream)
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=stream):
+            with recording(self, self.graph, stream=stream):
                 self.calculate()
 
     def _query_slot(self, slot: _QuerySlot):

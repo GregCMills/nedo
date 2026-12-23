@@ -3,7 +3,17 @@ from itertools import chain
 import numpy as np
 from scipy import sparse
 import torch
-from trimesh.graph import connected_component_labels
+
+
+def connected_component_labels(edges, node_count=None):
+    """The number of each node's connected component. The same as trimesh.graph.connected_component_labels,
+    without its import, which takes a quarter of a second at every start."""
+    from scipy.sparse import csgraph
+
+    edges = np.asarray(edges, np.int64)
+    count = int(edges.max()) + 1 if node_count is None else int(node_count)
+    matrix = sparse.coo_matrix((np.ones(len(edges), bool), edges.T), dtype=bool, shape=(count, count))
+    return csgraph.connected_components(matrix, directed=False)[1]
 
 
 def _pair_tensor(items, device) -> torch.Tensor:

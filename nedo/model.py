@@ -5,6 +5,7 @@ import torch.nn.functional as F
 
 from .collision.topology import contact_filter_keys, mesh_topology, stitch_contact_filter_keys
 from .config import Material, PhysicsConfig, TetMaterial
+from .sums import add_once
 
 
 @dataclass
@@ -23,13 +24,33 @@ class Model:
     edge_edge_filter: torch.Tensor
     material: Material
     config: PhysicsConfig
+    # Stiffness of the cloth by face, in place of the material's one pair: tri_ke and tri_ka in N/m.
+    # Bending has its own value per hinge as it is, in bending_weight. [F, 2]
+    face_moduli: torch.Tensor | None = None
     tets: torch.Tensor | None = None
     tet_dm_inverse: torch.Tensor | None = None
     tet_volume: torch.Tensor | None = None
     tet_stiffness_scale: torch.Tensor | None = None
+    # Elasticity by cell, in place of the material's one pair: mu and lambda in Pa, as from
+    # TetMaterial.lame. [T, 2]
+    tet_lame: torch.Tensor | None = None
     tet_material: TetMaterial | None = None
     face_tet_ids: torch.Tensor | None = None
     graph_edges: torch.Tensor | None = None
+    # Friction by material, in place of the material's two values: friction_table[a, b] between
+    # materials a and b, and which material each vertex and each obstacle vertex is.
+    friction_table: torch.Tensor | None = None
+    friction_ids: torch.Tensor | None = None
+    obstacle_friction_ids: torch.Tensor | None = None
+
+    def has_cloth(self) -> torch.Tensor:
+        """Whether there is cloth: a face with a point that can move and belongs to no solid. What only moves as
+        it is told, such as a blade, or as a hard body has all its points pinned, and so has spare room
+        (solver/room.py). A tensor, so that nobody need wait for the GPU."""
+        loose = ~self.pinned
+        if self.tets is not None:
+            loose.index_fill_(0, self.tets.flatten(), False)
+        return loose[self.faces].any()
 
     def edge_ratios(self, positions: torch.Tensor) -> torch.Tensor:
         start, end = self.edges.T
@@ -88,7 +109,7 @@ class ModelBuilder:
 
         vertex_area = rest.new_zeros(len(rest))
         for corner in range(3):
-            vertex_area.index_add_(0, faces[:, corner], area / 3)
+            add_once(vertex_area, faces[:, corner], area / 3)
 
         edges, face_pairs, shared_edges = mesh_topology(faces)
         hinge_faces = faces[face_pairs]
@@ -125,12 +146,14 @@ def _unique_edges(cells: torch.Tensor) -> torch.Tensor:
 class TetModelBuilder:
     """Precompute tetrahedral rest geometry, surface topology, and collision filters."""
 
-    def __init__(self, rest, tets, *, pinned=None, tet_density=None, tet_stiffness_scale=None):
+    def __init__(self, rest, tets, *, pinned=None, tet_density=None, tet_stiffness_scale=None,
+                 tet_lame=None):
         self.rest = rest
         self.tets = tets
         self.pinned = pinned
         self.tet_density = tet_density
         self.tet_stiffness_scale = tet_stiffness_scale
+        self.tet_lame = tet_lame
         self._geometry = None
         self._filters = {}
 
@@ -151,7 +174,7 @@ class TetModelBuilder:
             vertex_mass = geometry["rest"].new_zeros(len(geometry["rest"]))
             tet_mass = geometry["tet_volume"] * density / 4.0
             for corner in range(4):
-                vertex_mass.index_add_(0, geometry["tets"][:, corner], tet_mass)
+                add_once(vertex_mass, geometry["tets"][:, corner], tet_mass)
         else:
             vertex_mass = vertex_volume * material.density
         stiffness_scale = None
@@ -159,6 +182,11 @@ class TetModelBuilder:
             stiffness_scale = self.tet_stiffness_scale.to(
                 device=geometry["rest"].device, dtype=geometry["rest"].dtype,
             ).contiguous()
+        lame = None
+        if self.tet_lame is not None:
+            if self.tet_lame.shape != (len(geometry["tets"]), 2):
+                raise ValueError("tet_lame: expected mu and lambda for every tetrahedron")
+            lame = self.tet_lame.to(device=geometry["rest"].device, dtype=geometry["rest"].dtype).contiguous()
         return Model(
             **geometry,
             vertex_mass=vertex_mass,
@@ -167,6 +195,7 @@ class TetModelBuilder:
             material=cloth_material,
             config=config,
             tet_stiffness_scale=stiffness_scale,
+            tet_lame=lame,
             tet_material=material,
         )
 
@@ -181,7 +210,7 @@ class TetModelBuilder:
 
         vertex_volume = rest.new_zeros(len(rest))
         for corner in range(4):
-            vertex_volume.index_add_(0, tets[:, corner], volume / 4.0)
+            add_once(vertex_volume, tets[:, corner], volume / 4.0)
         if (vertex_volume <= 0).any():
             raise ValueError("every vertex must belong to a tetrahedron")
 

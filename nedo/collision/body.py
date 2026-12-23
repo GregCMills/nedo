@@ -5,11 +5,10 @@
 import numpy as np
 import torch
 import warp as wp
-from trimesh.geometry import faces_to_edges
-from trimesh.graph import connected_component_labels
 
 from ..state import BodyContact, ContactPlanes
 from ..warp_utils import KernelLauncher, device_from_torch, from_torch, warp_stream
+from .topology import connected_component_labels
 
 wp.set_module_options({"enable_backward": False})
 
@@ -67,21 +66,26 @@ def _is_closed_component(faces: torch.Tensor) -> bool:
     return bool(np.all((counts & 1) == 0))
 
 
+def _component_labels(triangles):
+    """Number of each triangle's connected component, counted in the order of their first triangles."""
+    labels = connected_component_labels(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2))[triangles[:, 0]]
+    _, first, which = np.unique(labels, return_index=True, return_inverse=True)
+    return np.argsort(np.argsort(first))[which]
+
+
 def _components(faces):
     triangles = faces.detach().cpu().numpy()
-    vertex_labels = connected_component_labels(faces_to_edges(triangles))
-    groups = {}
-    for index, label in enumerate(vertex_labels[triangles[:, 0]]):
-        groups.setdefault(label, []).append(index)
-    if len(groups) == 1:
+    labels = _component_labels(triangles)
+    if not labels.any():
         return [faces]
-    return [torch.as_tensor(triangles[indices], device=faces.device) for indices in groups.values()]
+    return [torch.as_tensor(triangles[labels == part], device=faces.device) for part in range(labels.max() + 1)]
 
 
 @wp.struct
 class BodyShape:
     mesh: wp.uint64
     faces: wp.array2d[wp.int32]
+    taken: wp.array[wp.int32]
 
 
 @wp.func
@@ -350,27 +354,120 @@ def _refit_bvh_all(mesh_ids: wp.array[wp.uint64], leaf_off: wp.array[wp.int32], 
     _refit_bvh_all_impl(wp.tid(), n_meshes, mesh_ids, leaf_off)
 
 
+@wp.func_native(r"""
+    return wp::closest_point_to_triangle(a, b, c, point);
+""")
+def _nearest_on(a: wp.vec3, b: wp.vec3, c: wp.vec3, point: wp.vec3) -> wp.vec2:
+    """The weights of a and b, by the formula of Warp's own search."""
+    ...
+
+
+@wp.func_native(r"""
+    // Warp's mesh_query_point_no_sign, but it passes over the faces taken. Of equally near ones it takes the
+    // first by its corners, whatever the order of the faces.
+    wp::Mesh m = wp::mesh_get(mesh);
+    int stack[BVH_QUERY_STACK_SIZE], count = 1, found = -1;
+    stack[0] = *m.bvh.root;
+    float best = max_dist * max_dist;
+    while (count) {
+        const int node = stack[--count];
+        const wp::BVHPackedNodeHalf lower = wp::bvh_load_node(m.bvh.node_lowers, node);
+        const wp::BVHPackedNodeHalf upper = wp::bvh_load_node(m.bvh.node_uppers, node);
+        if (wp::distance_to_aabb_sq(point, wp::vec3(lower.x, lower.y, lower.z), wp::vec3(upper.x, upper.y, upper.z)) > best) continue;
+        if (lower.b) {
+            for (int i = lower.i, end = upper.i; i < end; i++) {
+                const int face = wp::bvh_load_int(m.bvh.primitive_indices, i);
+                if (taken.data[face]) continue;
+                const int *corner = m.indices.data + 3 * face;
+                const wp::vec3 a = m.points.data[corner[0]], b = m.points.data[corner[1]], c = m.points.data[corner[2]];
+                const wp::vec2 at = wp::closest_point_to_triangle(a, b, c, point);
+                const float distance = wp::length_sq(at[0] * a + at[1] * b + (1.0f - at[0] - at[1]) * c - point);
+                bool first = distance < best;
+                if (distance == best && found >= 0) {
+                    const int *other = m.indices.data + 3 * found;
+                    for (int j = 0; j < 3; j++)
+                        if (corner[j] != other[j]) { first = corner[j] < other[j]; break; }
+                }
+                if (first) best = distance, found = face;
+            }
+            continue;
+        }
+        int child[2];
+        child[0] = lower.i, child[1] = upper.i;
+        float away[2];
+        for (int j = 0; j < 2; j++) {
+            const wp::BVHPackedNodeHalf lo = wp::bvh_load_node(m.bvh.node_lowers, child[j]), hi = wp::bvh_load_node(m.bvh.node_uppers, child[j]);
+            away[j] = wp::distance_to_aabb_sq(point, wp::vec3(lo.x, lo.y, lo.z), wp::vec3(hi.x, hi.y, hi.z));
+        }
+        const int near = away[0] < away[1] ? 0 : 1;  // the nearer one comes off the stack first
+        if (away[1 - near] <= best) stack[count++] = child[1 - near];
+        if (away[near] <= best) stack[count++] = child[near];
+    }
+    return found;
+""")
+def _face_left(mesh: wp.uint64, point: wp.vec3, taken: wp.array[wp.int32], max_dist: float) -> int:
+    """The nearest face that no opening has taken, or -1 if none is nearer than max_dist."""
+    ...
+
+
+@wp.func
+def _nearest_left(point: wp.vec3, next: wp.array[wp.vec3], faces: wp.array2d[wp.int32], taken: wp.array[wp.int32],
+                  mesh: wp.uint64, max_dist: float):
+    """_face_left, and the weights of its first two corners there."""
+    face = _face_left(mesh, point, taken, max_dist)
+    if face < 0:
+        return face, 0.0, 0.0
+    weights = _nearest_on(next[faces[face, 0]], next[faces[face, 1]], next[faces[face, 2]], point)
+    return face, 1.0 - weights[1] - (1.0 - weights[0] - weights[1]), weights[1]  # rounded as in Warp's search
+
+
 @wp.func
 def contact_point(point: wp.vec3, current: wp.array[wp.vec3], next: wp.array[wp.vec3],
                   faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float):
     result = wp.mesh_query_point_sign_parity(mesh, point, max_dist)
     if not result.result:
-        up = wp.vec3(0.0, 1.0, 0.0)
-        return point - 1.0e8 * up, wp.vec3(0.0), wp.int64(-1), wp.vec3(0.0), up, max_dist
-    face = result.face
+        return _no_contact(point, max_dist)
+    return _contact_on(point, current, next, faces, result.face, result.u, result.v, result.sign)
+
+
+@wp.func
+def _no_contact(point: wp.vec3, max_dist: float):
+    up = wp.vec3(0.0, 1.0, 0.0)
+    return point - 1.0e8 * up, wp.vec3(0.0), wp.int64(-1), wp.vec3(0.0), up, max_dist
+
+
+@wp.func
+def _contact_on(point: wp.vec3, current: wp.array[wp.vec3], next: wp.array[wp.vec3],
+                faces: wp.array2d[wp.int32], face: int, u: float, v: float, sign: float):
     a, b, c = faces[face, 0], faces[face, 1], faces[face, 2]
     pa, pb, pc = next[a], next[b], next[c]
-    u, v = result.u, result.v
     w = 1.0 - u - v
     closest = u * pa + v * pb + w * pc
     relative = point - closest
     length = wp.length(relative)
     if length > 1.0e-7:
-        normal = result.sign * (relative / length)
+        normal = sign * (relative / length)
     else:
         normal = wp.normalize(wp.cross(pb - pa, pc - pa))
     motion = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[c]) * w
-    return closest, motion, wp.int64(face), wp.vec3(u, v, w), normal, result.sign * length
+    return closest, motion, wp.int64(face), wp.vec3(u, v, w), normal, sign * length
+
+
+@wp.func
+def _contact_left(point: wp.vec3, current: wp.array[wp.vec3], next: wp.array[wp.vec3],
+                  faces: wp.array2d[wp.int32], taken: wp.array[wp.int32], mesh: wp.uint64, max_dist: float):
+    """contact_point with a body that openings may have taken faces from. Those still tell inside from
+    outside. Where the nearest is one of them the point is in the opening: outside, and only what is left of
+    the body touches it."""
+    result = wp.mesh_query_point_sign_parity(mesh, point, max_dist)
+    if not result.result:
+        return _no_contact(point, max_dist)
+    if taken[result.face] == 0:
+        return _contact_on(point, current, next, faces, result.face, result.u, result.v, result.sign)
+    face, u, v = _nearest_left(point, next, faces, taken, mesh, max_dist)
+    if face < 0:
+        return _no_contact(point, max_dist)
+    return _contact_on(point, current, next, faces, face, u, v, 1.0)
 
 
 @wp.func
@@ -387,12 +484,18 @@ def _tighten_radius(point: wp.vec3, next: wp.array[wp.vec3], faces: wp.array2d[w
 
 
 @wp.func
+def _point_on(points: wp.array[wp.vec3], faces: wp.array2d[wp.int32], face: int, u: float, v: float):
+    return u * points[faces[face, 0]] + v * points[faces[face, 1]] + (1.0 - u - v) * points[faces[face, 2]]
+
+
+@wp.func
 def _cached_plane_query(
     idx: int,
     pt: wp.vec3,
     current: wp.array[wp.vec3],
     next: wp.array[wp.vec3],
     faces: wp.array2d[wp.int32],
+    taken: wp.array[wp.int32],
     mesh: wp.uint64,
     comp: int,
     max_dist: float,
@@ -460,12 +563,8 @@ def _cached_plane_query(
             cache_val[idx] = 0.0
         return
 
-    face = res.face
-    a, b, d = faces[face, 0], faces[face, 1], faces[face, 2]
-    pa, pb, pc = next[a], next[b], next[d]
-    u, v = res.u, res.v
-    w = 1.0 - u - v
-    closest = u * pa + v * pb + w * pc
+    face, u, v = int(res.face), float(res.u), float(res.v)
+    closest = _point_on(next, faces, face, u, v)
     rel = pt - closest
     length = wp.length(rel)
     if length >= max_dist:
@@ -479,10 +578,35 @@ def _cached_plane_query(
         cache_val[idx] = (length - max_dist) * 0.995
         return
 
+    in_opening = taken[face] != 0
+    if in_opening:  # as in _contact_left
+        cache_val[idx] = 0.0
+        reach = max_dist
+        if pf >= 0:  # within search_r is the last face, unless that has been taken since
+            if taken[pf] == 0:
+                reach = search_r
+        face, u, v = _nearest_left(pt, next, faces, taken, mesh, reach)
+        if face < 0:
+            if pf != -2:
+                points[idx] = pt - 1.0e8 * up
+                motion[idx] = wp.vec3(0.0)
+                normals[idx] = up
+                prev_faces[idx] = wp.int32(-2)
+            return
+        closest = _point_on(next, faces, face, u, v)
+        rel = pt - closest
+        length = wp.length(rel)
+
+    a, b, d = faces[face, 0], faces[face, 1], faces[face, 2]
+    pa, pb, pc = next[a], next[b], next[d]
+    w = 1.0 - u - v
     prev_faces[idx] = wp.int32(face)
     points[idx] = closest
     motion[idx] = (pa - current[a]) * u + (pb - current[b]) * v + (pc - current[d]) * w
     if length > 1.0e-7:
+        if in_opening:
+            normals[idx] = rel / length
+            return
         if sign_valid:
             sign = cached_sign
         else:
@@ -499,7 +623,7 @@ def _cached_plane_query(
 @wp.kernel
 def _closest_planes_cached(
     candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], next: wp.array[wp.vec3],
-    faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float, probe_margin: float,
+    faces: wp.array2d[wp.int32], taken: wp.array[wp.int32], mesh: wp.uint64, max_dist: float, probe_margin: float,
     bounds_lo: wp.array2d[float], bounds_hi: wp.array2d[float], cull_radius: float,
     body_accum: wp.array[float], comp_closed: wp.array[wp.int32],
     prev_faces: wp.array[wp.int32], cache_pos: wp.array[wp.vec3],
@@ -508,7 +632,7 @@ def _closest_planes_cached(
 ):
     i = wp.tid()
     _cached_plane_query(
-        i, candidate[i], current, next, faces, mesh, 0, max_dist, probe_margin,
+        i, candidate[i], current, next, faces, taken, mesh, 0, max_dist, probe_margin,
         bounds_lo, bounds_hi, cull_radius, body_accum, comp_closed,
         prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals,
     )
@@ -528,7 +652,7 @@ def _component_contacts_cached(
     idx = i * n_comp + c
     shape = shapes[c]
     _cached_plane_query(
-        idx, candidate[i], current, next, shape.faces, shape.mesh, c, max_dist, probe_margin,
+        idx, candidate[i], current, next, shape.faces, shape.taken, shape.mesh, c, max_dist, probe_margin,
         bounds_lo, bounds_hi, cull_radius, body_accum, comp_closed,
         prev_faces, cache_pos, cache_bacc, cache_val, points, motion, normals,
     )
@@ -536,7 +660,7 @@ def _component_contacts_cached(
 
 @wp.kernel
 def _closest_planes(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], next: wp.array[wp.vec3],
-                    faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float,
+                    faces: wp.array2d[wp.int32], taken: wp.array[wp.int32], mesh: wp.uint64, max_dist: float,
                     bounds_lo: wp.array2d[float], bounds_hi: wp.array2d[float], cull_radius: float,
                     prev_faces: wp.array[wp.int32],
                     points: wp.array[wp.vec3], motion: wp.array[wp.vec3], normals: wp.array[wp.vec3]):
@@ -552,7 +676,7 @@ def _closest_planes(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], ne
     has_cache = prev_faces.shape[0] > 0
     if has_cache:
         search_r = _tighten_radius(pt, next, faces, prev_faces[i], max_dist)
-    p, d, face, _weights, n, _gap = contact_point(pt, current, next, faces, mesh, search_r)
+    p, d, face, _weights, n, _gap = _contact_left(pt, current, next, faces, taken, mesh, search_r)
     if has_cache:
         prev_faces[i] = wp.int32(face)
     points[i] = p
@@ -562,11 +686,11 @@ def _closest_planes(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], ne
 
 @wp.kernel
 def _closest(candidate: wp.array[wp.vec3], current: wp.array[wp.vec3], next: wp.array[wp.vec3],
-             faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float,
+             faces: wp.array2d[wp.int32], taken: wp.array[wp.int32], mesh: wp.uint64, max_dist: float,
              points: wp.array[wp.vec3], motion: wp.array[wp.vec3], ids: wp.array[wp.int64],
              bary: wp.array[wp.vec3], normals: wp.array[wp.vec3], clearance: wp.array[float]):
     i = wp.tid()
-    p, d, face, weights, n, gap = contact_point(candidate[i], current, next, faces, mesh, max_dist)
+    p, d, face, weights, n, gap = _contact_left(candidate[i], current, next, faces, taken, mesh, max_dist)
     points[i] = p
     motion[i] = d
     ids[i] = face
@@ -595,8 +719,8 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
     has_cache = prev_faces.shape[0] > 0
     if has_cache:
         search_r = _tighten_radius(pt, next[row], shape.faces, prev_faces[row, i, component], max_dist)
-    p, d, face, _weights, n, _gap = contact_point(pt, current[row], next[row],
-                                                  shape.faces, shape.mesh, search_r)
+    p, d, face, _weights, n, _gap = _contact_left(pt, current[row], next[row],
+                                                  shape.faces, shape.taken, shape.mesh, search_r)
     if has_cache:
         prev_faces[row, i, component] = wp.int32(face)
     points[row, i, component] = p
@@ -679,14 +803,21 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
 class BodyContactQuery:
     """Closest-point signed-distance queries against a (possibly multi-component) collider mesh."""
 
-    def __init__(self, faces):
+    def __init__(self, faces, taken=None):
+        """taken: faces that openings have taken from these bodies. Nothing touches them, but they still tell
+        what lies inside: through a hole one ray would tell it wrong (_contact_left)."""
         wp.init()
         device = faces.device
         self.faces = faces.to(dtype=torch.int32).contiguous().clone()
+        self.components = _components(self.faces)
+        left = self.components  # of each its faces, before those that only tell the side
+        self.taken = torch.zeros(len(self.faces), dtype=torch.int32, device=device)
+        self.component_taken = [torch.zeros(len(part), dtype=torch.int32, device=device) for part in left]
+        if taken is not None and len(taken):
+            self._add_taken(taken.to(self.faces))
         self._faces_wp = from_torch(self.faces)
         self.launcher = KernelLauncher()
         self.indices = self.faces.flatten().contiguous()
-        self.components = _components(self.faces)
         self.component_indices = [part.flatten().contiguous() for part in self.components]
         self.component_meshes = []
         self.shapes = []
@@ -698,7 +829,7 @@ class BodyContactQuery:
 
         comp_verts = []
         comp_ids = []
-        for idx, part in enumerate(self.components):
+        for idx, part in enumerate(left):
             verts = part.unique().to(torch.int32)
             comp_verts.append(verts)
             comp_ids.append(torch.full_like(verts, idx))
@@ -726,6 +857,22 @@ class BodyContactQuery:
         self._cache_val = None
         self._refit_plan_key = None
         self._refit_plan = None
+        self._listed = None  # the faces it was made with, the component of each, and which are left (keep_only)
+
+    def _add_taken(self, taken):
+        """Each component gets the rest of the body it was cut from: what openings took, and other parts of it."""
+        labels = torch.as_tensor(_component_labels(self.faces.cpu().numpy()), device=taken.device)
+        whole = torch.cat((self.faces, taken))
+        body = torch.as_tensor(_component_labels(whole.cpu().numpy()), device=taken.device)
+        ones = lambda rows: torch.ones(len(rows), dtype=torch.int32, device=taken.device)
+        parts = self.components
+        self.components, self.component_taken = [], []
+        for c, part in enumerate(parts):
+            other = body == body[torch.nonzero(labels == c)[0]]
+            other[:len(labels)] &= labels != c
+            self.components.append(torch.cat((part, whole[other])).contiguous())
+            self.component_taken.append(torch.cat((torch.zeros_like(ones(part)), ones(whole[other]))))
+        self.faces, self.taken = whole.contiguous(), torch.cat((self.taken, ones(taken)))
 
     def _get_refit_plan(self, meshes, device):
         key = tuple(m.id for m in meshes)
@@ -808,6 +955,37 @@ class BodyContactQuery:
             self.launcher.launch(_add_body_accum, n_comp,
                                  inputs=[self._body_accum_wp, self._comp_disp_wp], device=device)
 
+    def keep_only(self, faces):
+        """Mark every face as taken that is not in `faces`, a part of those this query was made with, as when
+        an opening forms. Captured graphs follow at once. Returns False, having changed nothing, when it takes a
+        new query, and says why in `refused`: other faces, or a connected component that fell apart or is
+        gone."""
+        self.refused = "it was never used" if self.points is None else "no face is left"
+        if self.points is None or not len(faces):
+            return False
+        faces = faces.detach().cpu().numpy() if isinstance(faces, torch.Tensor) else np.asarray(faces)
+        if self._listed is None:
+            left = self.taken.cpu().numpy() == 0
+            triangles = self.faces.cpu().numpy()[left]
+            self._listed = triangles, _component_labels(triangles), np.ones(len(triangles), bool)
+        listed, part, there = self._listed
+        size = max(int(listed.max()), int(faces.max())) + 1
+        keys, wanted = (f.astype(np.int64) @ np.array([size * size, size, 1]) for f in (listed, faces))
+        kept = np.isin(keys, wanted)
+        if not np.isin(wanted, keys[there]).all():
+            self.refused = "faces were made anew"
+            return False
+        left, count = _component_labels(listed[kept]), len(self.components)
+        if len(np.unique(part[kept])) != count or left.max() + 1 != count:
+            self.refused = f"{count} connected parts became {left.max() + 1}"
+            return False
+        marks = [(self.taken, ~kept)] + [(self.component_taken[c], ~kept[part == c]) for c in range(count)]
+        for taken, now in marks:  # behind these are faces taken before the query was made
+            taken[:len(now)] = torch.as_tensor(now, dtype=torch.int32, device=taken.device)
+        self._listed = listed, part, kept
+        self.invalidate_cache()
+        return True
+
     def reset_mesh(self):
         """Drop cached BVH meshes while preserving precomputed face components."""
         self.points = None
@@ -823,18 +1001,19 @@ class BodyContactQuery:
     def refit(self, body, *, merged=True, update_bounds=True):
         dev = wp.device_from_torch(body.device)
         if self.points is None:
-            self.points = body.contiguous().clone()
+            self.points = body.clone()
             self._body_accum.zero_()
             points_wp = from_torch(self.points, dtype=wp.vec3)
             if merged or len(self.components) == 1:
                 self.mesh = wp.Mesh(points=points_wp, indices=from_torch(self.indices))
             if len(self.components) > 1:
-                for comp_faces, indices in zip(self.components, self.component_indices):
+                for comp_faces, taken, indices in zip(self.components, self.component_taken, self.component_indices):
                     mesh = wp.Mesh(points=points_wp, indices=from_torch(indices))
                     self.component_meshes.append(mesh)
                     shape = BodyShape()
                     shape.mesh = mesh.id
                     shape.faces = from_torch(comp_faces)
+                    shape.taken = from_torch(taken)
                     self.shapes.append(shape)
                 self.shape_array = wp.array(self.shapes, dtype=BodyShape, device=dev)
             if update_bounds:
@@ -881,7 +1060,8 @@ class BodyContactQuery:
             tensors, outputs = allocate_contact_outputs(candidate)
             wp.launch(_closest, len(candidate), inputs=[
                 from_torch(candidate, dtype=wp.vec3), from_torch(body_current, dtype=wp.vec3),
-                from_torch(body_next, dtype=wp.vec3), from_torch(self.faces), wp.uint64(mesh), float(max_dist)],
+                from_torch(body_next, dtype=wp.vec3), from_torch(self.faces), from_torch(self.taken),
+                wp.uint64(mesh), float(max_dist)],
                 outputs=outputs, device=wp.device_from_torch(candidate.device))
             if len(self.components) == 1:
                 return BodyContact.single(*tensors)
@@ -910,6 +1090,7 @@ class BodyContactQuery:
                         (body_current, wp.vec3),
                         (body_next, wp.vec3),
                         self._faces_wp,
+                        self.taken,
                         wp.uint64(self.mesh.id),
                         max_d,
                         probe_margin,
@@ -954,6 +1135,7 @@ class BodyContactQuery:
                     (body_current, wp.vec3),
                     (body_next, wp.vec3),
                     self._faces_wp,
+                    self.taken,
                     wp.uint64(self.mesh.id),
                     float(max_dist),
                     self._bounds_lo_wp,

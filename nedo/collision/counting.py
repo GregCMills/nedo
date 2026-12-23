@@ -403,14 +403,14 @@ def _verify_adj8_ee_impl(gid: wp.int32, ne: wp.int32, n_flt: wp.int32,
     int i = gid;
     if (i < V) {
         const float* xd = (const float*)x.data;
-        ((float4*)pos4.data)[i] = make_float4(__ldg(xd + i * 3), __ldg(xd + i * 3 + 1), __ldg(xd + i * 3 + 2), 0.0f);
+        ((float4*)pos4.data)[i] = make_float4(__ldg(xd + i * 3), __ldg(xd + i * 3 + 1), __ldg(xd + i * 3 + 2), (i < live.data[0]) ? 0.0f : 1.0f);
     }
     if (i < nb2) counts_both.data[i] = 0;
     if (i < 40) scalars.data[i] = 0;
 """)
 def _reset_pack_impl(gid: wp.int32, x: wp.array[wp.vec3], pos4: wp.array[wp.vec4],
                      counts_both: wp.array[wp.int32], scalars: wp.array[wp.int32],
-                     V: wp.int32, nb2: wp.int32): ...
+                     live: wp.array[wp.int32], V: wp.int32, nb2: wp.int32): ...
 
 
 @wp.func_native(_CUDA_COMMON + r"""
@@ -419,7 +419,7 @@ def _reset_pack_impl(gid: wp.int32, x: wp.array[wp.vec3], pos4: wp.array[wp.vec4
     int f_blocks = (nf + 255) >> 8;
     bool is_f = (tg < f_blocks);
     int i = (is_f ? tg : (tg - f_blocks)) * 256 + threadIdx.x;
-    int N = is_f ? nf : ne;
+    int N = live.data[is_f ? 1 : 2];
     float ext = 0.0f;
     if (i < N) {
         const float4* p4 = (const float4*)pos4.data;
@@ -486,7 +486,7 @@ def _prep_count_t0_impl(
     e_keys: wp.array[wp.int32], e_ranks: wp.array[wp.int32],
     f_large_id: wp.array[wp.int32], f_large_ctr: wp.array[wp.vec3],
     e_large_id: wp.array[wp.int32], e_large_ctr: wp.array[wp.vec3],
-    scalars: wp.array[wp.int32], nf: wp.int32, ne: wp.int32, nb: wp.int32,
+    scalars: wp.array[wp.int32], live: wp.array[wp.int32], nf: wp.int32, ne: wp.int32, nb: wp.int32,
     f_thr: wp.float32, e_thr: wp.float32, f_inv_c0: wp.float32, e_inv_c0: wp.float32,
     side0: wp.int32, f_split: wp.int32, e_split: wp.int32,
 ): ...
@@ -547,7 +547,7 @@ def _count_t1_impl(
     int f_blocks = (nf + 255) >> 8;
     bool is_f = (tg < f_blocks);
     int i = (is_f ? tg : (tg - f_blocks)) * 256 + threadIdx.x;
-    int N = is_f ? nf : ne;
+    int N = live.data[is_f ? 1 : 2];
     if (i >= N) return;
     if (is_f) {
         int dst = offsets_both.data[f_keys.data[i]] + f_ranks.data[i];
@@ -573,7 +573,7 @@ def _scatter_both_impl(
     e_keys: wp.array[wp.int32], e_ranks: wp.array[wp.int32],
     e_hx_raw: wp.array[wp.uint32], e_hyz_raw: wp.array[wp.vec2ui],
     e_meta: wp.array[wp.vec4i], e_hx: wp.array[wp.uint32], e_hyz: wp.array[wp.vec2ui],
-    nf: wp.int32, ne: wp.int32, nb: wp.int32,
+    live: wp.array[wp.int32], nf: wp.int32, ne: wp.int32, nb: wp.int32,
 ): ...
 
 
@@ -589,6 +589,7 @@ def _make_broad_vt_code(side0: int) -> str:
     if (src >= nrows) return;
 
     const float4 pv4 = __ldg(((const float4*)pos4.data) + src);
+    if (pv4.w != 0.0f) return;  // beyond the live vertices
     const float px = pv4.x, py = pv4.y, pz = pv4.z;
     const float r_aabb = radius + 1.0e-6f;
     const float r_aabb_sq = r_aabb * r_aabb;
@@ -718,6 +719,7 @@ def _make_broad_ee_code(side0: int) -> str:
 
     const int* off = offsets.data + nb;
     const int e_base = offsets.data[nb];
+    if (row >= offsets.data[2 * nb] - e_base) return;  // beyond the live edges
     const int4* meta = (const int4*)e_meta.data;
     const uint32_t* hx_p = p_hx.data;
     const uint2* hyz_p = (const uint2*)p_hyz.data;
@@ -1598,8 +1600,8 @@ def _k_verify_adj8_ee(ne: int, n_flt: int, adj8: wp.array[wp.int32], edges: wp.a
 
 @wp.kernel(grid_stride=False)
 def _k_reset_pack(x: wp.array[wp.vec3], pos4: wp.array[wp.vec4], counts_both: wp.array[wp.int32],
-                  scalars: wp.array[wp.int32], V: int, nb2: int):
-    _reset_pack_impl(wp.tid(), x, pos4, counts_both, scalars, V, nb2)
+                  scalars: wp.array[wp.int32], live: wp.array[wp.int32], V: int, nb2: int):
+    _reset_pack_impl(wp.tid(), x, pos4, counts_both, scalars, live, V, nb2)
 
 
 @wp.kernel(grid_stride=False)
@@ -1610,13 +1612,13 @@ def _k_prep_count_t0(pos4: wp.array[wp.vec4], faces: wp.array[wp.int32], edges: 
                      e_keys: wp.array[wp.int32], e_ranks: wp.array[wp.int32],
                      f_large_id: wp.array[wp.int32], f_large_ctr: wp.array[wp.vec3],
                      e_large_id: wp.array[wp.int32], e_large_ctr: wp.array[wp.vec3],
-                     scalars: wp.array[wp.int32], nf: int, ne: int, nb: int,
+                     scalars: wp.array[wp.int32], live: wp.array[wp.int32], nf: int, ne: int, nb: int,
                      f_thr: float, e_thr: float, f_inv_c0: float, e_inv_c0: float,
                      side0: int, f_split: int, e_split: int):
     _prep_count_t0_impl(wp.tid(), pos4, faces, edges, f_hx_raw, f_hyz_raw, e_hx_raw, e_hyz_raw,
                         counts_both, f_keys, f_ranks, e_keys, e_ranks,
                         f_large_id, f_large_ctr, e_large_id, e_large_ctr,
-                        scalars, nf, ne, nb, f_thr, e_thr, f_inv_c0, e_inv_c0, side0, f_split, e_split)
+                        scalars, live, nf, ne, nb, f_thr, e_thr, f_inv_c0, e_inv_c0, side0, f_split, e_split)
 
 
 @wp.kernel(grid_stride=False)
@@ -1639,10 +1641,10 @@ def _k_scatter_both(faces: wp.array[wp.int32], edges: wp.array[wp.int32],
                     e_keys: wp.array[wp.int32], e_ranks: wp.array[wp.int32],
                     e_hx_raw: wp.array[wp.uint32], e_hyz_raw: wp.array[wp.vec2ui],
                     e_meta: wp.array[wp.vec4i], e_hx: wp.array[wp.uint32], e_hyz: wp.array[wp.vec2ui],
-                    nf: int, ne: int, nb: int):
+                    live: wp.array[wp.int32], nf: int, ne: int, nb: int):
     _scatter_both_impl(wp.tid(), faces, edges, offsets_both,
                        f_keys, f_ranks, f_hx_raw, f_hyz_raw, f_meta, f_hx, f_hyz,
-                       e_keys, e_ranks, e_hx_raw, e_hyz_raw, e_meta, e_hx, e_hyz, nf, ne, nb)
+                       e_keys, e_ranks, e_hx_raw, e_hyz_raw, e_meta, e_hx, e_hyz, live, nf, ne, nb)
 
 
 @wp.kernel(grid_stride=False)
@@ -1891,7 +1893,9 @@ class CountingEngine:
                  vt_filters: torch.Tensor, ee_filters: torch.Tensor,
                  radius: float, epsilon: float, capacities: tuple[int, int],
                  cloth_counts: tuple[int, int, int] | None = None,
-                 cached_filters: tuple | None = None):
+                 cached_filters: tuple | None = None, live: torch.Tensor | None = None):
+        """live: int32 [3] on the GPU, how many of the positions, faces and edges count; the rest are
+        room. Read at each run, so a captured graph follows it. All of them without it."""
         wp.init()
         device = positions.device
         self.device = device
@@ -1902,6 +1906,8 @@ class CountingEngine:
         self.edges = edges.int().contiguous()
         self.nf = len(self.faces)
         self.ne = len(self.edges)
+        self.live = live if live is not None else torch.tensor(
+            [self.V, self.nf, self.ne], dtype=torch.int32, device=device)
 
         self.vt_splits = (-1, -1) if cloth_counts is None else (cloth_counts[0], cloth_counts[1])
         self.ee_splits = (-1, -1) if cloth_counts is None else (cloth_counts[2], cloth_counts[2])
@@ -1912,8 +1918,9 @@ class CountingEngine:
         self.nb = n_parts * (self.side ** 3 + 4096)
         self.nb2 = 2 * self.nb
 
-        self.f_thr = _extent_threshold(positions, self.faces)
-        self.e_thr = _extent_threshold(positions, self.edges)
+        _, faces_used, edges_used = (self.V, self.nf, self.ne) if live is None else live.tolist()
+        self.f_thr = _extent_threshold(positions, self.faces[:faces_used])
+        self.e_thr = _extent_threshold(positions, self.edges[:edges_used])
         self.f_inv_c0 = 1.0 / ((self.radius + 0.5 * self.f_thr) * 0.675 * 1.001 + 1.0e-6)
         self.e_inv_c0 = 1.0 / ((self.radius + self.e_thr) * 0.675 * 1.001 + 1.0e-6)
         self.both_blocks = ((self.nf + 255) // 256) + ((self.ne + 255) // 256)
@@ -1982,10 +1989,11 @@ class CountingEngine:
         st = warp_stream(self.device)
         p4_wp = from_torch(self.pos4, dtype=wp.vec4)
         scalars_wp = from_torch(self.scalars)
+        live_wp = from_torch(self.live)
 
         wp.launch(_k_reset_pack, max(self.V, self.nb2, 40), block_dim=256, inputs=[
             from_torch(positions, dtype=wp.vec3), p4_wp,
-            from_torch(self.counts_both), scalars_wp, self.V, self.nb2,
+            from_torch(self.counts_both), scalars_wp, live_wp, self.V, self.nb2,
         ], stream=st)
         wp.launch(_k_prep_count_t0, self.both_blocks * 256, block_dim=256, inputs=[
             p4_wp, from_torch(self.faces.reshape(-1)), from_torch(self.edges.reshape(-1)),
@@ -1995,7 +2003,7 @@ class CountingEngine:
             from_torch(self.e_keys), from_torch(self.e_ranks),
             from_torch(self.f_large_id), from_torch(self.f_large_ctr, dtype=wp.vec3),
             from_torch(self.e_large_id), from_torch(self.e_large_ctr, dtype=wp.vec3),
-            scalars_wp, self.nf, self.ne, self.nb, self.f_thr, self.e_thr,
+            scalars_wp, live_wp, self.nf, self.ne, self.nb, self.f_thr, self.e_thr,
             self.f_inv_c0, self.e_inv_c0, self.side, self.vt_splits[1], self.ee_splits[1],
         ], stream=st)
         wp.launch(_k_count_t1, 32 * 256, block_dim=256, inputs=[
@@ -2018,7 +2026,7 @@ class CountingEngine:
             from_torch(self.e_hx_raw, dtype=wp.uint32), from_torch(self.e_hyz_raw, dtype=wp.vec2ui),
             from_torch(self.e_meta, dtype=wp.vec4i),
             from_torch(self.e_hx, dtype=wp.uint32), from_torch(self.e_hyz, dtype=wp.vec2ui),
-            self.nf, self.ne, self.nb,
+            live_wp, self.nf, self.ne, self.nb,
         ], stream=st)
 
         if self.nf > 0 and self.V > 0:

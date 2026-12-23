@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
@@ -8,9 +8,12 @@ from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
-from ..nn.network import MeshGraph
+from ..nn.network import MOST_CUT, MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
+from .balance import ROUNDS, Balance, may_be_stiff
+from .flight import OPENING, Flight, pieces
+from .guard import Guard
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
 
@@ -52,7 +55,19 @@ class Solver:
     """Time-stepper optimizing the incremental potential with a learned graph optimizer."""
 
     def __init__(self, model, network, body_faces, *, config=None, prescribe_pins=False,
-                 body_query=None, detector=None, graph=None, pin_indices=None):
+                 body_query=None, detector=None, graph=None, pin_indices=None, room=None):
+        """room: a room.Room makes the arrays that long, for load(). `model` is then given without room,
+        while states have room.vertices vertices and controls a pin target for each of `pin_indices`,
+        of which those past the mesh's own do not matter but must be finite."""
+        self.room = room
+        self.bodies = None  # rigid ones that move by themselves (rigid.py). Set it before the first step
+        if room is not None:
+            from .room import RoomyDetector, pad, pin_indices as with_spare
+
+            bare, model = model, pad(model, room)
+            detector = RoomyDetector(bare, model, room, config or SolverConfig())
+            self.used = len(bare.rest)  # vertices of the mesh. Behind them there is only spare room
+            pin_indices = with_spare(model, room)
         self.model = model
         self.network = network
         self.pin_indices = model.pinned.nonzero().flatten() if pin_indices is None else pin_indices
@@ -64,8 +79,12 @@ class Solver:
         self._launcher = KernelLauncher()
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
+        self.base_energy = base_energy
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
-        if detector is not None:
+        self.built_in = self.energy  # as it is before others are put around it
+        if room is not None:
+            self.detector = detector
+        elif detector is not None:
             detector.model = model
             detector.config = self.config
             self.detector = detector
@@ -75,11 +94,21 @@ class Solver:
             self.body_query = body_query
         else:
             self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
+        if self.body_query is not None:
+            base_energy.set_obstacles(self.body_query.components)
+        self.set_friction = base_energy.set_friction
+        self.guard = Guard(model)
+        # Only cloth needs the limit on the step scale (nn/network.py, tied_scale).
+        self.most_cut = (MOST_CUT * model.has_cloth())[None].to(model.rest.dtype)
+        self.flight = None
+        self.free = None  # what free_objects found in a mesh just loaded, for the graph
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
-        if graph is not None:
+        if room is not None:
+            self.graph = None  # the network has it as a table, which load() replaces
+        elif graph is not None:
             self.graph = graph
         else:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
@@ -97,8 +126,90 @@ class Solver:
             self.dat = None
             self.max_log_scale = None
 
+    def _links(self):
+        """What the network passes along between vertices, for a solver with room: every pair in a cell or an
+        edge, and each vertex to itself."""
+        model = self.model
+        loops = torch.arange(self.used, device=model.rest.device).expand(2, -1)
+        corners = model.tets.unbind(1)  # not model.tets[:, [i, j]]: a list as index is an upload that waits
+        ends = [(corners[i], corners[j]) for i in range(4) for j in range(i + 1, 4)] + [model.edges.unbind(1)]
+        pairs = torch.stack([torch.cat(side) for side in zip(*ends)])
+        return torch.cat((pairs, pairs.flip(0), loops), 1)
+
+    @torch.no_grad()
+    def load(self, model):
+        """Go on with another mesh, given without room, in the same arrays and with the same captured
+        graph. Go on from a new State. Energies put around the built-in ones are the caller's to bring up
+        to date (room.take_over). Raises OutOfRoom when something does not fit, here or in fitted(), which
+        must follow: replace the solver then."""
+        from .room import OutOfRoom, pad, pin_indices, take_over
+
+        padded, self.used = pad(model, self.room), len(model.rest)
+        for name, array in vars(self.model).items():
+            other = getattr(padded, name)
+            if not isinstance(array, torch.Tensor):
+                continue
+            if other is None or array.shape != other.shape:
+                raise OutOfRoom(name)
+            array.copy_(other)
+        self.pin_indices.copy_(pin_indices(self.model, self.room))
+        built_in = self.built_in
+        built_in.base.load(self.model)
+        if not take_over(built_in, TetEnergy(built_in.base), built_in.base):
+            raise OutOfRoom("cells")
+        if self.dat is not None:
+            self.dat.load(self.model)
+        self.detector.load(model)
+        self.guard.refit(self.model)
+        self.most_cut.copy_(MOST_CUT * self.model.has_cloth())
+        network = self.inference_network()
+        piece, apart = pieces(self.model, ROUNDS)
+        if self.flight is not None:
+            self.flight.fit(piece, apart)
+        # What only the GPU knows is asked for once, in fitted(): every answer makes the host wait.
+        self._asked = torch.stack((network.load(*self._links(), self.used), self.model.pinned.sum(), 1 - self.detector.fits[0].long(),
+                                   may_be_stiff(self.model, piece, apart).long()))
+        if self.iteration_graph is not None:
+            self.iteration_graph.resident = self.iteration_graph.snapshot_source = None
+            if self.iteration_graph.balance is not None:
+                self.iteration_graph.balance.current = False
+
+    def fitted(self):
+        """Wait for the last load() and raise OutOfRoom if its mesh did not fit. Call it as late as you can,
+        while the GPU works."""
+        from .room import OutOfRoom
+
+        degree, pins, close, stiff = self._asked.tolist()
+        for full, name in ((degree > self.room.degree, "neighbours"), (pins > self.room.pins, "pins"),
+                           (close, "pairs too close to collide")):
+            if full:
+                raise OutOfRoom(name)
+        graph = self.iteration_graph
+        if graph is not None and graph.query is not None and (stiff or graph.balance is not None):
+            if Balance.lacks(graph.balance, self):
+                raise OutOfRoom("whole objects")
+
+    @torch.no_grad()
+    def enter(self, state):
+        """Take a new state into the captured graph, which then does all of its first step. prepare() does
+        the same on the host, and waits for the GPU about ten times. Returns whether it could: without a
+        graph that keeps states step() takes the state as usual."""
+        graph = self.iteration_graph
+        return graph is not None and graph.key == (None, None) and graph.enter(state)
+
     def clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         return log_scale if self.max_log_scale is None else log_scale.clamp_max(self.max_log_scale)
+
+    def open_log_scale(self, positions: torch.Tensor, log_scale: torch.Tensor) -> torch.Tensor:
+        """The step scale a time step starts with: on each axis at least 64 times what float32 can
+        resolve at the largest coordinate.
+
+        The scale carries over from the last time step, where it went on shrinking after convergence.
+        Below the resolution updates round to nothing. The network then sees that nothing changed and
+        leaves the scale there. The factor lets vertices with a small share of the force move too."""
+        finfo = torch.finfo(positions.dtype)
+        smallest = 64 * finfo.eps * positions.abs().amax(-2)
+        return torch.maximum(log_scale, smallest.clamp_min(finfo.tiny).log())
 
     @torch.no_grad()
     def detect(self, reference) -> ContactSnapshot:
@@ -121,7 +232,7 @@ class Solver:
         if self.dat is None:
             return proposed
         current = state.positions if state.candidate is None else state.candidate
-        projection = self.dat.project(state.collision_snapshot, proposed, current)
+        projection = self.dat.project(state.collision_snapshot, proposed, current, bodies=self.bodies)
         projected = projection.positions
         if projection.needs_refresh[0]:
             state.collision_snapshot = self.detect(projected)
@@ -129,10 +240,19 @@ class Solver:
 
     def inference_network(self):
         if not FusedOptimizer.supports(self.network):
+            if self.room is not None:
+                raise ValueError("A solver with room needs the fused network: width 96 and depth 1")
             return self.network
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
         if self._fused_cache is None or self._fused_cache[0] != version:
-            self._fused_cache = (version, FusedOptimizer(self.network, self.graph, len(self.model.rest)))
+            size = len(self.model.rest)
+            if self.room is None:
+                fused = FusedOptimizer(self.network, self.graph, size)
+            else:
+                fused = FusedOptimizer(self.network, None, size, self.room.degree, divided=self.room.divided)
+                if int(fused.load(*self._links(), self.used)) > self.room.degree:
+                    raise ValueError(f"A vertex has more than Room.degree={self.room.degree} neighbours")
+            self._fused_cache = (version, fused)
             self.iteration_graph = None
         return self._fused_cache[1]
 
@@ -144,7 +264,7 @@ class Solver:
         if inertial_out is None:
             inertial_out = torch.empty_like(state.positions)
         if target_out is None:
-            target_out = inertial_out if (mode == 0 or gravity_step == 0.0) else torch.empty_like(state.positions)
+            target_out = inertial_out if mode == 0 else torch.empty_like(state.positions)
         prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
         with wp.ScopedStream(warp_stream(state.positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(
@@ -168,6 +288,11 @@ class Solver:
                 target_out[self.pin_indices] = control.pin_targets
         return inertial_out, target_out
 
+    def take_flight(self):
+        if self.flight is None:
+            self.flight = Flight(self)
+        return self.flight
+
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
         if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
@@ -181,6 +306,8 @@ class Solver:
         if state.previous_velocity is None:
             state.previous_velocity = state.velocity.clone()
         state.inertial, target = self.predict(state, control)
+        if self.bodies is not None:
+            self.bodies.begin(self.model.config, {id(a): a for a in (state.inertial, target)}.values())
         if self.dat is None:
             if self.model.config.cloth_contact_stiffness == 0.0:
                 state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
@@ -192,8 +319,22 @@ class Solver:
                 state.collision_snapshot = self.detect(state.positions)
             if target is not state.inertial:
                 state.candidate = state.positions.detach()
-                for _ in range(8):
-                    projection = self.dat.project(state.collision_snapshot, target, state.candidate)
+                flight = self.take_flight()
+                flight.look(state.positions, target)
+                far = bool(flight.far[0])
+                if far:
+                    flight.plan(state.positions, target)
+                    far = bool(flight.flies[0])
+                if far:  # it flies before the first move instead of after it, as in the recorded graph
+                    state.candidate = torch.empty_like(state.positions)
+                    flight.fly(state.positions, state.inertial, target, state.candidate)
+                    if self.body_query is not None:
+                        state.body_contact = self.body_query.query(state.candidate, control.body_next, control.body_current)
+                    state.collision_snapshot = self.detect(state.candidate)
+                for k in range(OPENING):
+                    if self.bodies is not None and (k > 0 or far):
+                        self.bodies.go_on()
+                    projection = self.dat.project(state.collision_snapshot, target, state.candidate, bodies=self.bodies)
                     state.candidate = projection.positions.detach()
                     if not projection.needs_refresh[0]:
                         break
@@ -203,6 +344,7 @@ class Solver:
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
+        state.history = replace(state.history, log_scale=self.open_log_scale(state.positions, state.history.log_scale))
 
     def network_inputs(self, state: State, candidate, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(
@@ -215,17 +357,29 @@ class Solver:
             body_stiffness=body_stiffness,
             reference=state.collision_snapshot.reference,
         )
+        self.full_gradient = gradient  # also on pinned points
         return {
             "gradient": gradient[None],
             "history": state.history,
             "pinned": self.model.pinned,
             "graph": self.graph,
+            "most_cut": self.most_cut,
         }
 
     def evaluate_update(self, state, control, update, history, *, body_stiffness=None,
                         cloth_stiffness=None, compute_energy=True) -> StepResult:
         current = state.candidate.detach()
-        proposal = self._truncate(state, self.constrain(current + update[0], control))
+        if self.network.training:
+            proposal = current + update[0]
+        else:
+            clock = torch.tensor([state.iteration, 0, self.config.iterations], dtype=torch.int32, device=current.device)
+            proposal = self.guard.propose(self.inference_network(), state.history, history, update[0], current,
+                                          self.model.pinned, clock)
+        proposal = self.constrain(proposal, control)
+        if self.bodies is not None:
+            self.bodies.solve(self, current, state.positions, self.full_gradient, state.body_contact,
+                              state.collision_snapshot.contacts, None, proposal)
+        proposal = self._truncate(state, proposal)
         energy = None
         terms = {}
         if compute_energy:
@@ -278,6 +432,8 @@ class Solver:
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
         if velocity is None:
             velocity = (state.candidate - state.positions) / self.model.config.dt
+        if self.bodies is not None:
+            self.bodies.finish(self.model.config.dt)
         state.previous_velocity = state.velocity.detach()
         state.velocity = velocity.detach()
         state.positions = state.candidate.detach()
@@ -293,7 +449,7 @@ class Solver:
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
         if self.config.cuda_graph and not self.network.training:
-            from .graph import ITER_INDEX
+            from .graph import _OVERFLOW, ITER_INDEX
 
             self.inference_network()
             graph = self.iteration_graph
@@ -307,6 +463,10 @@ class Solver:
                         cloth_stiffness=cloth_stiffness,
                         compute_energy=compute_energy,
                     )
+                if graph.last_status[_OVERFLOW]:  # no step was made: the state had too many contacts (enter)
+                    graph.resident = state.collision_snapshot = None
+                    return self.step(state, control, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
+                                     compute_energy=compute_energy)
                 # Capacity overflowed inside the resident graph: rebuild and finish on host.
                 state.iteration = graph.last_status[ITER_INDEX]
                 state.positions = graph.state.positions.clone()

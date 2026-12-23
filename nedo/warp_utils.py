@@ -1,11 +1,39 @@
+import gc
+from contextlib import contextmanager
 from functools import lru_cache
+from weakref import WeakSet
 
 import torch
 import warp as wp
 
+_recorded = WeakSet()  # whatever holds a recorded graph: solvers' iteration graphs, contact queries
 
-@lru_cache(maxsize=32)
+
+@contextmanager
+def recording(owner, graph, **options):
+    """torch.cuda.graph(graph, **options), during which no older recorded graph can be freed.
+
+    CUDA refuses that ("operation not permitted when stream is capturing") and the new graph is lost
+    with it, or the process. An old solver sits in a reference cycle, so Python's garbage collector
+    frees it at any moment, also in the middle of a recording. So the collector waits, and every
+    owner of a graph, with all that it refers to, is held until the recording is over.
+    """
+    held, collecting = list(_recorded), gc.isenabled()
+    _recorded.add(owner)
+    gc.disable()
+    try:
+        with torch.cuda.graph(graph, **options):
+            yield
+    finally:
+        if collecting:
+            gc.enable()
+        del held
+
+
+@lru_cache(maxsize=None)  # PyTorch hands out 32 streams in turn, and there is the default one
 def stream_from_torch(stream):
+    """The same Warp stream each time. Warp forgets a stream when the object for it goes, so a second object for
+    the same one must never exist: when the first went, a recording with the second failed ("unknown stream")."""
     return wp.stream_from_torch(stream)
 
 

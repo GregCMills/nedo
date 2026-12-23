@@ -13,10 +13,10 @@ from ..collision.topology import mesh_topology
 from ..energy import StitchEnergy
 from ..energy.kernels import (
     build_primitive_boxes,
-    cloth_ee_gradient,
-    cloth_vt_gradient,
     combined_ee_gradient,
     combined_vt_gradient,
+    contact_gradient,
+    FrictionTable,
     elasticity_gradient,
     vertex_gradient,
 )
@@ -24,7 +24,8 @@ from ..energy.physical import _stretching_coefficients
 from ..nn.fused import FusedOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, History
-from ..warp_utils import from_torch, stream_from_torch, warp_stream
+from ..sums import Forces, Sum, add_force
+from ..warp_utils import from_torch, recording, stream_from_torch, warp_stream
 from .solver import _INIT_MODES, _predict_step
 
 wp.set_module_options({"enable_backward": False})
@@ -113,12 +114,12 @@ def _init_body_spring_gradient(x_curr: wp.array[wp.vec3], body_target: wp.array[
 
 @wp.kernel(enable_backward=False)
 def _body_laplacian_gradient(x_curr: wp.array[wp.vec3], body_target: wp.array[wp.vec3],
-                             edges: wp.array2d[wp.int32], grad: wp.array[wp.vec3], nv: int, k_lap: float):
+                             edges: wp.array2d[wp.int32], forces: Forces, nv: int, k_lap: float):
     idx = wp.tid()
     u, v = edges[idx, 0], edges[idx, 1]
     d = k_lap * ((x_curr[nv + u] - body_target[u]) - (x_curr[nv + v] - body_target[v]))
-    wp.atomic_add(grad, nv + u, d)
-    wp.atomic_add(grad, nv + v, -d)
+    add_force(forces, u, d)
+    add_force(forces, v, -d)
 
 
 @wp.kernel(enable_backward=False)
@@ -354,7 +355,7 @@ class _DeformableBodyGraph:
         torch.cuda.current_stream(dev).wait_stream(stream)
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
-        with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
+        with (recording(self, self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(wstream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=wstream, external=True)
             try:
@@ -488,14 +489,15 @@ class _DeformableBodyGraph:
             self.cloth_curr_wp, self.cloth_inertial_wp, self.cloth_prev_wp, mass,
             float(cfg.dt), float(cfg.gravity),
             base_energy._empty_planes, base_energy._empty_planes, base_energy._empty_planes,
-            float(cfg.body_contact_radius), 0.0, float(mat.friction), float(cfg.friction_eps * cfg.dt),
+            float(cfg.body_contact_radius), 0.0, float(mat.friction), owner._no_table, float(cfg.friction_eps * cfg.dt),
             self.cloth_grad_wp, self.drift_stats_wp,
         ])
         elastic_count = max(len(solver.model.faces), len(solver.model.bending_indices))
         if elastic_count:
             wp.launch(elasticity_gradient, elastic_count, inputs=[
                 self.cloth_curr_wp, faces, dm, area, hinges, bending_weight,
-                float(mat.tri_ke), float(bulk), float(slope), self.cloth_grad_wp,
+                float(mat.tri_ke), float(bulk), float(slope), base_energy.own_wp,
+                owner._cloth_sum.forces,
             ])
         if self.stitch is not None:
             if self.att_targets_wp is not None and owner._att_surf_ids_wp is not None:
@@ -503,7 +505,8 @@ class _DeformableBodyGraph:
                     self.x_curr_wp, owner._att_surf_ids_wp, owner._att_bary_wp,
                     owner._att_offsets_wp, self.att_targets_wp, int(nv),
                 ])
-            self.stitch._constraints(self.cloth_curr, self.stitch.empty_values, self.cloth_grad)
+            self.stitch._constraints(self.cloth_curr, self.stitch.empty_values, owner._cloth_sum.forces)
+        owner._cloth_sum.add_to(self.cloth_grad)
 
         wp.launch(_init_body_spring_gradient, n_surf,
                   inputs=[self.x_curr_wp, self.body_next_target_wp, self.grad_wp, int(nv), float(owner.config.target_stiffness)])
@@ -628,7 +631,10 @@ class DeformableBody:
                  config: DeformableBodyConfig | None = None, targets=None, attachments=None):
         if not len(body_faces):
             raise ValueError("DeformableBody requires a non-empty body surface mesh")
+        if solver.model.friction_table is not None:
+            raise ValueError("DeformableBody supports one friction per scene, not a friction_table")
         wp.init()
+        self._no_table = FrictionTable()
         self.solver, self.config, self.targets = solver, config or DeformableBodyConfig(), targets
         self.device, self.nv, self.nb = body.device, len(solver.model.rest), len(body)
         self.positions = body.clone()
@@ -656,6 +662,7 @@ class DeformableBody:
 
         self._empty_hinges = from_torch(torch.empty((0, 4), dtype=torch.int32, device=self.device))
         self._empty_bweight = from_torch(torch.empty(0, dtype=torch.float32, device=self.device))
+        self._no_own = from_torch(torch.empty((0, 3), dtype=torch.float32, device=self.device), dtype=wp.vec3)
         self._att_surf_ids_wp = self._att_bary_wp = self._att_offsets_wp = None
         if attachments is not None and attachments[0].numel():
             remapped = local_map[attachments[0]]
@@ -694,6 +701,10 @@ class DeformableBody:
         self._empty_hx = from_torch(torch.empty(0, dtype=torch.int32, device=self.device))
         self._empty_hyz = from_torch(torch.empty((0, 2), dtype=torch.int32, device=self.device), dtype=wp.vec2i)
         self._empty_counts_wp = from_torch(torch.empty(0, dtype=torch.int32, device=self.device))
+        # Elastic and contact forces add up in integers (nedo/sums.py), one sum for each gradient.
+        self._cloth_sum = Sum(self.nv, self.device)
+        self._surf_sum = Sum(self.n_surf, self.device)
+        self._contact_sum = Sum(n_tot, self.device)
         self._eager_bufs = None
         self.iteration_graph = None
         self.metrics: dict = {}
@@ -723,39 +734,34 @@ class DeformableBody:
         eps = float(cfg.friction_eps * cfg.dt)
         same = (cfg.cloth_contact_radius == cfg.body_contact_radius
                 and cfg.cloth_contact_stiffness == cfg.body_contact_stiffness and cf == mat.friction)
-        if vt_cap:
+        if same:
+            s = min(max(vt_cap, ee_cap), self._contact_launch_size)
+            wp.launch(contact_gradient, s, inputs=[
+                x_curr_wp, x_prev_wp, self.joint.faces_wp, self.joint.edges_wp, vhx, vhyz, fhx, fhyz, ehx, ehyz,
+                vt_v_wp, vt_f_wp, ee_a_wp, ee_b_wp,
+                float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf), self._no_table, eps,
+                float(self.solver.config.edge_eps),
+                pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), self._contact_sum.forces,
+            ])
+        if vt_cap and not same:
             s = min(vt_cap, self._contact_launch_size)
-            if same:
-                wp.launch(cloth_vt_gradient, s, inputs=[
-                    x_curr_wp, x_prev_wp, self.joint.faces_wp, vhx, vhyz, fhx, fhyz, vt_v_wp, vt_f_wp,
-                    float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf), eps,
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
-                ])
-            else:
-                wp.launch(combined_vt_gradient, s, inputs=[
-                    x_curr_wp, x_prev_wp, self.joint.faces_wp, vhx, vhyz, fhx, fhyz, vt_v_wp, vt_f_wp,
-                    int(self.nv), int(self.joint.nf),
-                    float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf),
-                    float(cfg.body_contact_radius), float(cfg.body_contact_stiffness), float(mat.friction), eps,
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
-                ])
-        if ee_cap:
+            wp.launch(combined_vt_gradient, s, inputs=[
+                x_curr_wp, x_prev_wp, self.joint.faces_wp, vhx, vhyz, fhx, fhyz, vt_v_wp, vt_f_wp,
+                int(self.nv), int(self.joint.nf),
+                float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf),
+                float(cfg.body_contact_radius), float(cfg.body_contact_stiffness), float(mat.friction), eps,
+                pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), self._contact_sum.forces,
+            ])
+        if ee_cap and not same:
             s = min(ee_cap, self._contact_launch_size)
-            if same:
-                wp.launch(cloth_ee_gradient, s, inputs=[
-                    x_curr_wp, x_prev_wp, self.joint.edges_wp, ehx, ehyz, ee_a_wp, ee_b_wp,
-                    float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf), eps,
-                    float(self.solver.config.edge_eps),
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
-                ])
-            else:
-                wp.launch(combined_ee_gradient, s, inputs=[
-                    x_curr_wp, x_prev_wp, self.joint.edges_wp, ehx, ehyz, ee_a_wp, ee_b_wp, int(self.joint.ne),
-                    float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf),
-                    float(cfg.body_contact_radius), float(cfg.body_contact_stiffness), float(mat.friction),
-                    eps, float(self.solver.config.edge_eps),
-                    pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), grad_wp,
-                ])
+            wp.launch(combined_ee_gradient, s, inputs=[
+                x_curr_wp, x_prev_wp, self.joint.edges_wp, ehx, ehyz, ee_a_wp, ee_b_wp, int(self.joint.ne),
+                float(cfg.cloth_contact_radius), float(cfg.cloth_contact_stiffness), float(cf),
+                float(cfg.body_contact_radius), float(cfg.body_contact_stiffness), float(mat.friction),
+                eps, float(self.solver.config.edge_eps),
+                pair_counts_wp, drift_stats_wp, bucket_ends_wp, bucket_radius, int(s), self._contact_sum.forces,
+            ])
+        self._contact_sum.add_to(grad_wp)
 
     def _launch_body_regularization(self, x_curr_wp, body_curr_wp, body_target_wp,
                                     body_dm_wp, body_area_wp, grad_wp, body_grad_wp):
@@ -765,11 +771,14 @@ class DeformableBody:
             slope_b = (bulk_b * (1.0e-10 - 1.0) - k_reg) / 2.0e-10
             wp.launch(elasticity_gradient, len(self.surf_faces), inputs=[
                 body_curr_wp, self.surf_faces_wp, body_dm_wp, body_area_wp,
-                self._empty_hinges, self._empty_bweight, k_reg, bulk_b, slope_b, body_grad_wp,
+                self._empty_hinges, self._empty_bweight, k_reg, bulk_b, slope_b, self._no_own,
+                self._surf_sum.forces,
             ])
+            self._surf_sum.add_to(body_grad_wp)
         elif reg == "laplacian" and k_reg > 0.0:
             wp.launch(_body_laplacian_gradient, len(self.surf_edges),
-                      inputs=[x_curr_wp, body_target_wp, self.surf_edges_wp, grad_wp, int(self.nv), k_reg])
+                      inputs=[x_curr_wp, body_target_wp, self.surf_edges_wp, self._surf_sum.forces, int(self.nv), k_reg])
+            self._surf_sum.add_to(body_grad_wp)
 
     def _sync_full_positions(self, target_full: torch.Tensor):
         if self.has_unused:

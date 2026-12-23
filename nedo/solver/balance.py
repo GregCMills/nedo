@@ -1,0 +1,424 @@
+"""Whole objects beside the network, so that a push is worth the same on both sides.
+
+The network works on every point and leaves a little of the net force on each object undone. Mostly that does no
+harm. It does in two cases:
+- A soft object touches a hard body that moves by itself (rigid.py). The body makes an exact step for its own side,
+  the soft one does not for its own: the hit makes or swallows momentum.
+- A solid is stiff for its weight, like foam. A push then goes through many cells in one time step, and the
+  network, which passes news from neighbour to neighbour, loses track of the object as a whole.
+  It then slides on a floor as if there were next to no friction. So does loose cloth, which is left alone here: it
+  would need its steps to stop at contacts, and friction with the push that is left after the step.
+
+In a time step in which that is so and the objects are near each other, every EACH-th iteration also solves for how
+all free objects move as a whole: one Newton step together, six numbers each, soft ones without pins and rigid
+bodies alike. It allows for what the network moves in the same iteration. The points of soft objects go only a part
+of their step, the same for all, so that no point goes further than SHARE of the way that the objects cover against
+each other in the time step: the network has to make up for it inside the objects. It keeps its memory as its own move
+left it. LAST iterations without the network end the time step, for what is then left between whole objects. There
+the step is shortened by the smallest share that the limiter gives to any point: were only the points at the
+contact held back, the rest of a soft object would be pushed onto them.
+
+Every other time step, and a scene that can have no such contact, is the same to the bit as without this file. Only
+the recorded graph (graph.py) has whole objects, which is what the engine runs on a GPU.
+"""
+import numpy as np
+import torch
+import warp as wp
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+
+from ..warp_utils import from_torch, warp_stream
+from .flight import pieces
+from .rigid import LANES, MOST, Bodies, _STIFF, _collect, _newton, centre_now, resistance, turn_now
+
+wp.set_module_options({"enable_backward": False})
+
+
+EACH = 2  # of so many iterations with the network one has whole objects beside it
+LAST = 2  # iterations without the network at the end of a time step
+SHARE = 0.03  # of the way that objects cover against each other in a time step
+STIFF = 5.0  # above this a solid is stiff for its weight: the cells that a push gets through in one time step, squared
+ROUNDS = 5  # in which points pass on which piece they belong to, each about four times as far as the last
+THREADS = 84 * 4 * 64  # for a loop over the contact pairs, or as many as there are points
+
+# What a point belongs to: nothing that is free to move, a soft object, one that is stiff for its time step, a hard one.
+_SOFT, _STIFF_ONE, _HARD = wp.constant(1), wp.constant(2), wp.constant(3)
+
+
+@wp.func
+def counts(a: int, b: int):
+    """Whether contact between two such points asks for whole objects. Two hard ones have rigid.py."""
+    return a == _STIFF_ONE or b == _STIFF_ONE or (a > 0 and b > 0 and (a == _HARD or b == _HARD))
+
+
+@wp.func
+def speed_apart(owner: wp.array[wp.int32], kind: wp.array[wp.int32], v: wp.array[wp.vec3], i: int, j: int):
+    """How fast two points move against each other, -1 if they do not count."""
+    if owner[i] != owner[j] and counts(kind[i], kind[j]):
+        return wp.length(v[i] - v[j])
+    return -1.0
+
+
+@wp.kernel
+def _near(owner: wp.array[wp.int32], kind: wp.array[wp.int32], x: wp.array[wp.vec3], v: wp.array[wp.vec3],
+          points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], radius: float, dt: float,
+          faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+          vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32], edge_a: wp.array[wp.int32],
+          edge_b: wp.array[wp.int32], pair_counts: wp.array[int], stride: int, seen: wp.array[float]):
+    """The highest speed at which objects move against each other, or against an obstacle, where they are near and it
+    counts. The contact pairs say where that is."""
+    tid = wp.tid()
+    fastest = float(-1.0)
+    if tid < kind.shape[0]:
+        if kind[tid] != _HARD and counts(kind[tid], 0):
+            for shape in range(points.shape[1]):
+                way = v[tid] * dt - shift[tid, shape]
+                gap = wp.dot(x[tid] - points[tid, shape], normals[tid, shape])
+                if gap + wp.min(wp.dot(way, normals[tid, shape]), 0.0) < 2.0 * radius:
+                    fastest = wp.max(fastest, wp.length(way) / dt)
+    for pair in range(tid, int(pair_counts[0]), stride):
+        fastest = wp.max(fastest, speed_apart(owner, kind, v, vertices[pair], faces[face_ids[pair], 0]))
+    for pair in range(tid, int(pair_counts[1]), stride):
+        fastest = wp.max(fastest, speed_apart(owner, kind, v, edges[edge_a[pair], 0], edges[edge_b[pair], 0]))
+    if fastest >= 0.0:
+        wp.atomic_max(seen, 0, fastest)
+
+
+@wp.kernel
+def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.array[float], dt: float,
+           near: wp.array[int], running: wp.array[int], beside: wp.array[int]):
+    """What a soft object's turn is about: any point near its middle will do, the matrix knows where the mass is. And
+    which iterations come now, those with whole objects beside the network or those without."""
+    i = wp.tid()
+    if lead[i] >= 0:
+        b.c_at[i] = wp.vec3d(x[lead[i]])
+    if i == 0:
+        near[0] = wp.int32(seen[0] >= 0.0)
+        b.most[0] = wp.max(9.81 * dt * dt, SHARE * seen[0] * dt)
+        beside[0] = near[0]
+        running[0] = 1 - near[0]
+        seen[0] = -1.0
+
+
+@wp.kernel
+def _weigh(b: Bodies, near: wp.array[int], x: wp.array[wp.vec3]):
+    """How the inertia of each soft object resists a move and a turn. Once in a time step will do: it only finds the
+    way to go."""
+    i = wp.tid()
+    if near[0] == 0 or b.point[i] <= 0.0:
+        return
+    k = b.owner[i]
+    part = resistance(wp.vec3(wp.vec3d(x[i]) - b.c_at[k]), wp.vec3(0.0, 1.0, 0.0), b.point[i], b.point[i])
+    for j in range(21):
+        if part[6 + j] != 0.0:
+            wp.atomic_add(b.inert, k, j, wp.int64(wp.rint(wp.float64(part[6 + j]) * _STIFF)))
+
+
+@wp.kernel
+def _carry(b: Bodies, rigid: int, x: wp.array[wp.vec3], move: wp.array[wp.vec3], share: wp.array[float]):
+    """How the whole step moves each point."""
+    i = wp.tid()
+    if i == 0:
+        share[0] = 1.0
+    k = b.owner[i]
+    if k < 0:
+        move[i] = wp.vec3(0.0)
+    elif k < rigid:
+        move[i] = wp.vec3(b.c_to[k] + b.r_to[k] * b.local[i] - wp.vec3d(x[i]))
+    else:
+        turn = wp.vec3d(b.step[k, 3], b.step[k, 4], b.step[k, 5])
+        move[i] = wp.vec3(wp.vec3d(b.step[k, 0], b.step[k, 1], b.step[k, 2]) + wp.cross(turn, wp.vec3d(x[i]) - b.c_at[k]))
+
+
+@wp.kernel
+def _least(owner: wp.array[wp.int32], reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
+           move: wp.array[wp.vec3], fractions: wp.array[float], radius: float, share: wp.array[float]):
+    """The smallest share that any point may go: past no other surface, and not beyond the distance for which the
+    contact pairs are known."""
+    i = wp.tid()
+    if owner[i] < 0:
+        return
+    s = float(fractions[i])
+    d = move[i]
+    offset = current[i] - reference[i]
+    a = wp.dot(d, d)
+    if a > 0.0 and wp.length(offset + s * d) > radius:
+        h, c = wp.dot(offset, d), wp.dot(offset, offset) - radius * radius
+        disc = wp.sqrt(wp.max(h * h - a * c, 0.0))
+        root = float(0.0)
+        if h >= 0.0:
+            root = -c / wp.max(h + disc, 1.0e-30)
+        else:
+            root = (disc - h) / a
+        s = wp.min(s, wp.clamp(root, 0.0, 1.0))
+    if s < 1.0:
+        wp.atomic_min(share, 0, s)
+
+
+@wp.kernel
+def _go(b: Bodies, rigid: int, move: wp.array[wp.vec3], share: wp.array[float], x: wp.array[wp.vec3]):
+    i = wp.tid()
+    k = b.owner[i]
+    if k < 0:
+        return
+    if k >= rigid:
+        x[i] = x[i] + share[0] * move[i]
+        return
+    b.share[k] = share[0]
+    x[i] = wp.vec3(centre_now(b, k) + wp.quat_rotate(turn_now(b, k), b.local[i]))
+
+
+@wp.kernel
+def _centres_after(b: Bodies, rigid: int):
+    i = wp.tid()
+    if i < rigid:
+        b.c_at[i] = centre_now(b, i)
+
+
+@wp.func
+def whole_way(b: Bodies, i: int, x: wp.vec3):
+    """How the step of its object moves a point."""
+    k = wp.max(b.owner[i], 0)
+    turn = wp.vec3d(b.step[k, 3], b.step[k, 4], b.step[k, 5])
+    return wp.vec3(wp.vec3d(b.step[k, 0], b.step[k, 1], b.step[k, 2]) + wp.cross(turn, wp.vec3d(x) - b.c_at[k]))
+
+
+@wp.kernel
+def _add(b: Bodies, rigid: int, x: wp.array[wp.vec3], move: wp.array[wp.vec3], asked: wp.array[wp.vec3],
+         proposal: wp.array[wp.vec3], relative: int):
+    """Move the soft objects' points by the part of the step that they go."""
+    i = wp.tid()
+    k = b.owner[i]
+    move[i] = wp.vec3(0.0)
+    if k >= rigid:
+        move[i] = b.part[0] * whole_way(b, i, x[i])
+        asked[i] = b.own[i] + move[i]
+        # In this order in both cases: spare room and pins elsewhere change no digit (room.py).
+        if relative != 0:
+            proposal[i] = asked[i]
+        elif wp.length_sq(move[i]) > 0.0:
+            proposal[i] = x[i] + asked[i]
+
+
+class Balance:
+    """For one solver. owner: the object of each vertex, -1 for those of none and of objects with pins. The bodies
+    of rigid.py come first, and share their places with this."""
+
+    @staticmethod
+    def of(solver):
+        """None if no object of the scene can need it. A mesh that is cut may come apart."""
+        rigid = 0 if solver.bodies is None else solver.bodies.count
+        stiff = free_objects(solver.model)[3]
+        count = min(MOST, rigid + len(stiff))  # of too many the smallest go without
+        if not len(stiff) or count == rigid or not (rigid or stiff.max() > STIFF * (1.0 if solver.room is None else 0.5)):
+            return None
+        if solver.room is not None:
+            count = max(count, min(MOST, rigid + 2 * len(stiff) + 16))
+        return Balance(solver, count, rigid)
+
+    @staticmethod
+    def lacks(balance, solver):
+        """Whether the graph that has this balance, or None, was recorded without something that the solver's mesh now
+        needs: the engine then makes a new solver, as for a mesh that has too many points."""
+        rigid = 0 if solver.bodies is None else solver.bodies.count
+        solver.free = free_objects(solver.model)
+        stiff = solver.free[3]
+        ready = balance is not None
+        return bool((stiff.max(initial=0.0) > STIFF and not ready)
+                    or (balance is not None and min(MOST, rigid + len(stiff)) > balance.count))
+
+    def __init__(self, solver, count, rigid):
+        model = solver.model
+        device, points = model.rest.device, len(model.rest)
+        self.count, self.points, self.rigid, self.device = count, points, rigid, device
+        self.kind = torch.zeros(points, dtype=torch.int32, device=device)
+        double = lambda *shape: torch.zeros(shape, dtype=torch.float64, device=device)
+        ahead = double(count, 4)
+        ahead[:, 3] = 1.0
+        t = dict(owner=torch.full((points,), -1, dtype=torch.int32, device=device), point=torch.zeros(points, device=device),
+                 first=torch.zeros(1, dtype=torch.int32, device=device),
+                 lead=torch.zeros(points, dtype=torch.int32, device=device), local=double(points, 3),
+                 stiffness=torch.zeros(count, device=device), held=torch.zeros(count, dtype=torch.int32, device=device),
+                 share=torch.ones(count, device=device), sums=torch.zeros((count * count, 27), dtype=torch.int64, device=device),
+                 touch=torch.zeros(count * count, dtype=torch.int32, device=device), factor=torch.zeros((count, 21), device=device),
+                 right=double(count, 6), step=double(count, 6), mass=double(count), inertia=double(count, 3, 3), r_to=double(count, 3, 3),
+                 **{k: double(count, 3) for k in ("c", "c_free", "c_from", "c_at", "c_to", "c_best", "c_held", "spin_held", "v", "spin", "before")},
+                 **{k: ahead.clone() for k in ("q", "q_free", "q_from", "q_best", "q_held")})
+        kinds = dict(dict.fromkeys(("local", "v", "spin", "before", "c", "c_free", "c_from", "c_at", "c_to", "c_best", "c_held", "spin_held"), wp.vec3d),
+                     **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d)
+        bodies = solver.bodies
+        if bodies is not None:  # from now on theirs are the first rows of these
+            for k in ("stiffness", "held", "share", "step", "mass", "inertia", "r_to", "c", "c_free", "c_from", "c_at", "c_to", "c_best",
+                      "c_held", "spin_held", "v", "spin", "before", "q", "q_free", "q_from", "q_best", "q_held"):
+                t[k][:rigid].copy_(bodies.t[k])
+                bodies.t[k] = t[k][:rigid]
+                setattr(bodies.struct, k, from_torch(bodies.t[k], dtype=kinds.get(k)))
+        self.t, self.struct, self.struct_beside = t, Bodies(), Bodies()
+        for struct in (self.struct, self.struct_beside):
+            for k, a in t.items():
+                setattr(struct, k, from_torch(a, dtype=kinds.get(k)))
+            struct.own = from_torch(torch.zeros((0, 3), device=device), dtype=wp.vec3)
+            struct.alone = from_torch(double(0, 6))
+            struct.reach = struct.most = struct.part = from_torch(torch.zeros(0, device=device))
+        self.alone, self.reach, self.most, self.part = double(rigid, 6), torch.zeros(count, device=device), torch.zeros(1, device=device), torch.zeros(1, device=device)
+        self.inert = torch.zeros((count, 21), dtype=torch.int64, device=device)
+        self.net = torch.zeros((count * LANES, 8), dtype=torch.int64, device=device)
+        self.struct.inert, self.struct.net = from_torch(self.inert), from_torch(self.net)
+        self.seen = torch.full((1,), -1.0, device=device)
+        beside = self.struct_beside
+        beside.inert, beside.net = self.struct.inert, self.struct.net
+        beside.alone, beside.reach, beside.most, beside.part = map(from_torch, (self.alone, self.reach, self.most, self.part))
+        self.lead = torch.full((count,), -1, dtype=torch.int32, device=device)  # of each soft object the point nearest its middle
+        self.move, self.share = torch.zeros((points, 3), device=device), torch.ones(1, device=device)
+        self.asked = torch.zeros((points, 3), device=device)  # where the network and this want the points of soft objects
+        self.no_orders = torch.zeros(3, dtype=torch.int32, device=device)
+        self.no_vectors, self.no_planes = torch.zeros((0, 3), device=device), torch.zeros((0, 0, 3), device=device)
+
+        self.fit(solver)
+
+    def fit(self, solver):
+        """For another mesh of the same sizes. The captured graph follows. Of too many pieces the smallest go without."""
+        model = solver.model
+        owner, lead, reach, stiff = solver.free or free_objects(model)
+        solver.free = None
+        n = min(len(lead), self.count - self.rigid)
+        owner = torch.as_tensor(np.where((owner >= 0) & (owner < n), owner + self.rigid, -1), dtype=torch.int32, device=self.device)
+        above = torch.as_tensor(stiff > STIFF, device=self.device)
+        self.kind.copy_(torch.where(owner < 0, 0, torch.where(above[(owner - self.rigid).clamp_min(0).long()], 2, 1)))
+        self.t["point"].copy_(torch.where(owner >= 0, model.vertex_mass.reshape(-1).double() / model.config.dt**2, 0.0))
+        self.lead.fill_(-1)
+        self.lead[self.rigid:self.rigid + n] = torch.as_tensor(lead[:n], dtype=torch.int32, device=self.device)
+        self.reach.zero_()
+        self.reach[self.rigid:self.rigid + n] = torch.as_tensor(reach[:n], dtype=torch.float32, device=self.device)
+        if solver.bodies is not None:
+            theirs = solver.bodies.t["owner"]
+            owner = torch.where(theirs >= 0, theirs, owner)
+            self.kind.masked_fill_(theirs >= 0, 3)
+            first = int(solver.bodies.t["first"])
+            self.t["local"].zero_()
+            self.t["local"][first:first + solver.bodies.points].copy_(solver.bodies.t["local"])
+        self.t["owner"].copy_(owner)
+        self.current = True
+
+    def launch(self, kernel, count, inputs, **options):
+        with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
+            wp.launch(kernel, count, inputs=inputs, device=str(self.device), **options)
+
+    def start(self, solver, x, velocity, planes, pairs, pair_counts, near, running, beside):
+        """Before the first iteration of a time step, and after new contact pairs. near becomes 1 if whole objects
+        are asked for, else 0."""
+        most = max(len(pairs.vertex_ids), len(pairs.edge_a), self.points)
+        stride = max(min(most, THREADS), self.points)
+        static, vec, seen = solver.base_energy.static, lambda a: from_torch(a, dtype=wp.vec3), from_torch(self.seen)
+        config = solver.model.config
+        self.launch(_near, stride, [self.struct.owner, from_torch(self.kind), vec(x), vec(velocity),
+                                    *map(vec, self.planes(planes)), config.body_contact_radius, config.dt, static[1], static[6], *map(from_torch, (
+            pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)), stride, seen])
+        self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, config.dt, near, running, beside])
+        self.inert.zero_()
+        self.launch(_weigh, self.points, [self.struct, near, vec(x)])
+
+    def planes(self, planes):
+        return [self.no_planes] * 3 if planes is None else [planes.collision_points, planes.collision_displacement, planes.collision_normals]
+
+    def solve(self, struct, orders, solver, x, start, gradient, planes, pairs, pair_counts):
+        """One Newton step of all objects, into struct.step."""
+        vec = lambda a: from_torch(a, dtype=wp.vec3)
+        energy, config, material = solver.base_energy, solver.model.config, solver.model.material
+        body = self.planes(planes)
+        most = max(len(pairs.vertex_ids), len(pairs.edge_a), self.points)
+        stride = max(min(most, THREADS), self.points)
+        friction = material.friction if material.cloth_friction is None else material.cloth_friction
+        self.launch(_collect, stride, [
+            struct, vec(x), vec(start), vec(gradient), *map(vec, body), config.body_contact_radius,
+            config.body_contact_stiffness, energy.static[1], energy.static[6], from_torch(pairs.vertex_ids),
+            from_torch(pairs.face_ids), from_torch(pairs.edge_a), from_torch(pairs.edge_b), config.cloth_contact_radius,
+            config.cloth_contact_stiffness, friction, energy.friction_table, config.friction_eps * config.dt,
+            solver.config.edge_eps, from_torch(pair_counts), energy._drift_stats_wp, from_torch(pairs.bucket_ends),
+            float(pairs.bucket_radius), stride])
+        self.launch(_newton, MOST, [struct, config.dt, orders], block_dim=MOST)
+
+    def step(self, solver, x, start, gradient, planes, snapshot, pair_counts, wanted):
+        """An iteration without the network: moves x."""
+        vec = lambda a: from_torch(a, dtype=wp.vec3)
+        self.solve(self.struct, from_torch(self.no_orders), solver, x, start, gradient, planes, snapshot.contacts, pair_counts)
+        self.launch(_carry, self.points, [self.struct, self.rigid, vec(x), vec(self.move), from_torch(self.share)])
+        dat = solver.dat
+        dat.project(snapshot, self.move, x, pair_counts=pair_counts, refresh_out=wanted, relative=True)
+        self.launch(_least, self.points, [self.struct.owner, vec(snapshot.reference), vec(x), dat._disp_wp, dat._fractions_wp,
+                                          dat.radius, from_torch(self.share)])
+        self.launch(_go, self.points, [self.struct, self.rigid, vec(self.move), from_torch(self.share), vec(x)])
+        if self.rigid:
+            self.launch(_centres_after, self.rigid, [self.struct, self.rigid])
+
+    def beside(self, solver, x, start, gradient, planes, pairs, pair_counts, own, proposal, relative):
+        """In an iteration of the network, which wants to move the points by `own`: add to the proposal what is then
+        left for whole objects, but no point further than the bound, and the same part for all. Leaves in self.move
+        what it added."""
+        vec, bodies, orders = lambda a: from_torch(a, dtype=wp.vec3), solver.bodies, solver.guard.orders_wp
+        struct = self.struct_beside
+        struct.own = vec(own)
+        self.solve(struct, orders, solver, x, start, gradient, planes, pairs, pair_counts)
+        self.launch(_add, self.points, [struct, self.rigid, vec(x), vec(self.move), vec(self.asked), vec(proposal),
+                                        int(relative)])
+        if bodies is not None:
+            bodies.place(proposal, x if relative else None)
+
+
+def may_be_stiff(model, piece=None, apart=None):
+    """What free_objects finds out about stiffness, on the GPU: that takes 10 ms on the host, which has to wait for the
+    mesh. Whether any object is stiff for its weight or nearly so, or cannot be told in ROUNDS. piece, apart: what
+    flight.pieces found out in so many."""
+    if piece is None:
+        piece, apart = pieces(model, ROUNDS)
+    weight, pinned = model.vertex_mass.reshape(-1), model.pinned.reshape(-1).to(model.vertex_mass)
+    total = lambda of, a: torch.zeros_like(weight).index_add_(0, of, a.to(weight))
+    size, mass, held = (total(piece, a) for a in (torch.ones_like(weight), weight, pinned))
+    stiff = torch.zeros_like(weight)
+
+    def square(corners, amount, modulus, power):
+        of = piece[corners[:, 0].long()]
+        cell2 = (total(of, amount) / size.clamp_min(1)).clamp_min(1e-30) ** power
+        return total(of, amount * modulus) / mass.clamp_min(1e-30) * model.config.dt**2 / cell2
+
+    if model.tets is not None:
+        modulus = 3.0 * (model.tet_material.lame[0] if model.tet_lame is None else model.tet_lame[:, 0])
+        if model.tet_stiffness_scale is not None:
+            modulus = modulus * model.tet_stiffness_scale
+        stiff = square(model.tets, model.tet_volume, modulus, 2 / 3)
+    # These sums differ in the last digit from run to run, so ask well before it matters.
+    return apart | (torch.where((size >= 4) & (held == 0) & (mass > 0), stiff, 0.0) > 0.9 * STIFF).any()
+
+
+def free_objects(model):
+    """The number of the object that each vertex belongs to, the largest first, and -1 for objects with pins and what
+    is too small to turn. And of each object the vertex nearest its middle, how far the others are from it, and
+    how stiff it is: the square of the cells that a push gets through in one time step."""
+    host = lambda a: a.cpu().numpy()
+    n, edges = len(model.rest), host(model.edges)
+    links = [edges] if model.tets is None else [edges, *(host(model.tets)[:, [0, k]] for k in (1, 2, 3))]
+    a, b = np.concatenate(links).T
+    pieces, ids = connected_components(coo_matrix((np.ones(len(a)), (a, b)), (n, n)), directed=False)
+    size, pins = np.bincount(ids, minlength=pieces), np.bincount(ids, host(model.pinned), pieces)
+    free = np.flatnonzero((size >= 4) & (pins == 0))
+    order = free[np.argsort(-size[free], kind="stable")]
+    number = np.full(pieces, -1)
+    number[order] = np.arange(len(order))
+    mass, rest = host(model.vertex_mass).reshape(-1).astype(np.float64), host(model.rest).astype(np.float64)
+    weight = np.maximum(np.bincount(ids, mass, pieces), 1e-300)
+    middle = np.stack([np.bincount(ids, mass * rest[:, k], pieces) for k in range(3)], 1) / weight[:, None]
+    far = ((rest - middle[ids]) ** 2).sum(1)
+    by = np.lexsort((far, ids))  # each piece's vertices together, the nearest first
+    lead = by[np.searchsorted(ids[by], np.arange(pieces))]
+    reach = np.zeros(pieces)
+    np.maximum.at(reach, ids, np.linalg.norm(rest - rest[lead[ids]], axis=1))
+    # Young's modulus times volume over mass, and the volume that a vertex has. Cloth stays as the network leaves it.
+    stiff = np.zeros(pieces)
+    if model.tets is not None:
+        modulus = 3.0 * (model.tet_material.lame[0] if model.tet_lame is None else host(model.tet_lame)[:, 0])
+        if model.tet_stiffness_scale is not None:
+            modulus = modulus * host(model.tet_stiffness_scale)
+        of, volume = ids[host(model.tets)[:, 0]], host(model.tet_volume)
+        cell2 = np.maximum(np.bincount(of, volume, pieces) / size, 1e-30) ** (2 / 3)
+        stiff = np.bincount(of, volume * modulus, pieces) / weight * model.config.dt**2 / cell2
+    return number[ids], lead[order], reach[order], stiff[order]

@@ -8,6 +8,7 @@ import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
 from ..nn.network import LearnedOptimizer
+from ..warp_utils import recording
 from .batch import TrainingBatch
 from .pool import EpisodePool
 
@@ -107,7 +108,7 @@ class GraphedOptimizers:
         self._stream = torch.cuda.Stream(device=self.device)
         self._stream.wait_stream(torch.cuda.current_stream(self.device))
         self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph, stream=self._stream):
+        with recording(self, self._graph, stream=self._stream):
             torch._foreach_div_(self._captured_grads, self.batch_size)
             for optimizer in self.optimizers.values():
                 optimizer.step()

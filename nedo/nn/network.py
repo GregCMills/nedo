@@ -7,6 +7,8 @@ from torch import nn
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
+LEAST_MOVE = 0.03  # of the step scale: the smallest move that may keep it
+MOST_CUT = math.log(4)  # what smaller moves may take off the log of the scale in one iteration
 
 
 def soft_clip(value: torch.Tensor) -> torch.Tensor:
@@ -27,6 +29,26 @@ def free_mean(hidden: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
     otherwise pull the pooled controller input toward a constant, inflating the step size."""
     free = (~pinned).to(hidden.dtype)[None, :, None]
     return (hidden * free).sum(dim=1, keepdim=True) / free.sum(dim=1, keepdim=True).clamp_min(1)
+
+
+def tied_scale(log_scale: torch.Tensor, direction: torch.Tensor, pinned: torch.Tensor,
+               most_cut: torch.Tensor | None = None) -> torch.Tensor:
+    """The step scale to go on with: on each axis no more than 1 / LEAST_MOVE times the size of the
+    moves just made with it, but never less than a quarter of what it was. An axis on which nothing
+    moved keeps its scale.
+
+    The network sees its last move divided by the scale. If the scale runs far ahead of the moves, it
+    sees none, and what is left of its output is a small constant that no force asks for: times such a
+    scale, a push. The size is sqrt(sum of d^4 / sum of d^2), which the vertices that move decide,
+    however many rest beside them.
+
+    most_cut: in place of MOST_CUT. With 0 the scale stays as it is, to the bit."""
+    square = direction.float().square().masked_fill(pinned[None, :, None], 0)
+    total = square.sum(1, keepdim=True)
+    size = (square.square().sum(1, keepdim=True) / total.clamp_min(2.0**-40)).sqrt()
+    cut = (size / LEAST_MOVE).clamp_min(1e-30).log()
+    cut = cut.clamp(-MOST_CUT, 0) if most_cut is None else cut.maximum(-most_cut).clamp_max(0)
+    return log_scale + torch.where(total > 2.0**-40, cut, 0).to(log_scale.dtype)
 
 
 def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
@@ -145,7 +167,7 @@ class LearnedOptimizer(nn.Module):
 
     def forward(
         self, *, gradient: torch.Tensor, history: History,
-        pinned: torch.Tensor, graph: MeshGraph,
+        pinned: torch.Tensor, graph: MeshGraph, most_cut: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, History]:
         batch, vertices, _ = gradient.shape
         features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
@@ -155,6 +177,8 @@ class LearnedOptimizer(nn.Module):
         controller = self.scale_controller(free_mean(hidden, pinned))
         log_scale = (history.log_scale + NormalizeBackward.apply(controller).to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * direction
+        if not self.training:
+            log_scale = tied_scale(log_scale, direction, pinned, most_cut).clamp_min(MIN_LOG_SCALE)
         return update, History(raw_gradient, update, log_scale)
 
     def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids, pinned=None):

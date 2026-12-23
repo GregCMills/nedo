@@ -10,7 +10,7 @@ from ..collision.joint import BodyDAT
 from ..energy import StitchEnergy, cross_contact, scalar_terms
 from ..energy.contact import _pack_and_drift, _reset_cross_stats
 from ..state import ContactPairs, ContactSnapshot, History, State
-from ..warp_utils import from_torch, stream_from_torch
+from ..warp_utils import from_torch, recording, stream_from_torch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -624,7 +624,7 @@ class JointIterationGraph:
         torch.cuda.current_stream(self.device).wait_stream(stream)
         self.pool = torch.cuda.MemPool()
         self.graph = torch.cuda.CUDAGraph()
-        with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
+        with (recording(self, self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=warp_stream, external=True)
             try:
@@ -699,6 +699,8 @@ class JointBody:
     """Coupled cloth-and-body stepper using joint DAT to keep fast-moving colliders intersection-free."""
 
     def __init__(self, solver, body, body_faces, config, targets=None):
+        if solver.model.friction_table is not None:
+            raise ValueError("JointBody supports one friction per scene, not a friction_table")
         self.solver = solver
         self.config = config
         self.positions = body.clone()
