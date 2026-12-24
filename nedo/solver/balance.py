@@ -6,8 +6,9 @@ harm. It does in two cases:
   the soft one does not for its own: the hit makes or swallows momentum.
 - A solid is stiff for its weight, like foam. A push then goes through many cells in one time step, and the
   network, which passes news from neighbour to neighbour, loses track of the object as a whole.
-  It then slides on a floor as if there were next to no friction. So does loose cloth, which is left alone here: it
-  would need its steps to stop at contacts, and friction with the push that is left after the step.
+  It then slides on a floor as if there were next to no friction. Loose cloth loses friction too, but asks for nothing
+  here: it would need its steps to stop at contacts, and friction with the push that is left after the step. Where others
+  ask, it takes part, but goes no further than GENTLY allows: as a stiff whole it was thrown off what it had fallen on.
 
 In a time step in which that is so and the objects are near each other, every EACH-th iteration also solves for how
 all free objects move as a whole: one Newton step together, six numbers each, soft ones without pins and rigid
@@ -28,16 +29,20 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from ..warp_utils import from_torch, warp_stream
+from . import joined
 from .flight import pieces
-from .rigid import LANES, MOST, Bodies, _STIFF, _collect, _newton, centre_now, resistance, turn_now
+from .rigid import LANES, MOST, Bodies, _collect, _newton, centre_now, resistance, turn_now, units, whole
 
 wp.set_module_options({"enable_backward": False})
 
 
 EACH = 2  # of so many iterations with the network one has whole objects beside it
+FASTEST = 100.0  # m/s: sums have room for what changes a soft object's speed by this in one time step
 LAST = 2  # iterations without the network at the end of a time step
+GENTLY = 40.0  # m/s^2: what those give a sheet at most, 4 times its weight
 SHARE = 0.03  # of the way that objects cover against each other in a time step
 STIFF = 5.0  # above this a solid is stiff for its weight: the cells that a push gets through in one time step, squared
+COARSE = 8, 12  # powers of 2: an object whose turn weighs fewer units than the first gets finer ones, so that it weighs the second
 ROUNDS = 5  # in which points pass on which piece they belong to, each about four times as far as the last
 THREADS = 84 * 4 * 64  # for a loop over the contact pairs, or as many as there are points
 
@@ -111,7 +116,20 @@ def _weigh(b: Bodies, near: wp.array[int], x: wp.array[wp.vec3]):
     part = resistance(wp.vec3(wp.vec3d(x[i]) - b.c_at[k]), wp.vec3(0.0, 1.0, 0.0), b.point[i], b.point[i])
     for j in range(21):
         if part[6 + j] != 0.0:
-            wp.atomic_add(b.inert, k, j, wp.int64(wp.rint(wp.float64(part[6 + j]) * _STIFF)))
+            wp.atomic_add(b.inert, k, j, whole(part[6 + j], b.unit[k][1]))
+
+
+@wp.kernel
+def _gently(b: Bodies, limit: wp.array[float], reach: wp.array[float]):
+    """A sheet bends rather than going along as a whole. It goes no further than its limit."""
+    k = wp.tid()
+    if limit[k] <= 0.0:
+        return
+    way = float(wp.length(wp.vec3d(b.step[k, 0], b.step[k, 1], b.step[k, 2]))
+                + wp.length(wp.vec3d(b.step[k, 3], b.step[k, 4], b.step[k, 5])) * wp.float64(reach[k]))
+    if way > limit[k]:
+        for c in range(6):
+            b.step[k, c] = b.step[k, c] * wp.float64(limit[k] / way)
 
 
 @wp.kernel
@@ -208,7 +226,7 @@ class Balance:
     def of(solver):
         """None if no object of the scene can need it. A mesh that is cut may come apart."""
         rigid = 0 if solver.bodies is None else solver.bodies.count
-        stiff = free_objects(solver.model)[3]
+        stiff = free_objects(solver.model, solver.bodies)[3]
         count = min(MOST, rigid + len(stiff))  # of too many the smallest go without
         if not len(stiff) or count == rigid or not (rigid or stiff.max() > STIFF * (1.0 if solver.room is None else 0.5)):
             return None
@@ -221,7 +239,7 @@ class Balance:
         """Whether the graph that has this balance, or None, was recorded without something that the solver's mesh now
         needs: the engine then makes a new solver, as for a mesh that has too many points."""
         rigid = 0 if solver.bodies is None else solver.bodies.count
-        solver.free = free_objects(solver.model)
+        solver.free = free_objects(solver.model, solver.bodies)
         stiff = solver.free[3]
         ready = balance is not None
         return bool((stiff.max(initial=0.0) > STIFF and not ready)
@@ -236,19 +254,20 @@ class Balance:
         ahead = double(count, 4)
         ahead[:, 3] = 1.0
         t = dict(owner=torch.full((points,), -1, dtype=torch.int32, device=device), point=torch.zeros(points, device=device),
-                 first=torch.zeros(1, dtype=torch.int32, device=device),
+                 index=torch.arange(points, dtype=torch.int32, device=device),
                  lead=torch.zeros(points, dtype=torch.int32, device=device), local=double(points, 3),
-                 stiffness=torch.zeros(count, device=device), held=torch.zeros(count, dtype=torch.int32, device=device),
+                 stiffness=torch.zeros(count, device=device), unit=torch.ones((count, 2), device=device),
+                 full=torch.zeros(count, dtype=torch.int32, device=device), held=torch.zeros(count, dtype=torch.int32, device=device),
                  share=torch.ones(count, device=device), sums=torch.zeros((count * count, 27), dtype=torch.int64, device=device),
                  touch=torch.zeros(count * count, dtype=torch.int32, device=device), factor=torch.zeros((count, 21), device=device),
                  right=double(count, 6), step=double(count, 6), mass=double(count), inertia=double(count, 3, 3), r_to=double(count, 3, 3),
                  **{k: double(count, 3) for k in ("c", "c_free", "c_from", "c_at", "c_to", "c_best", "c_held", "spin_held", "v", "spin", "before")},
                  **{k: ahead.clone() for k in ("q", "q_free", "q_from", "q_best", "q_held")})
         kinds = dict(dict.fromkeys(("local", "v", "spin", "before", "c", "c_free", "c_from", "c_at", "c_to", "c_best", "c_held", "spin_held"), wp.vec3d),
-                     **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d)
+                     **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d, unit=wp.vec2)
         bodies = solver.bodies
         if bodies is not None:  # from now on theirs are the first rows of these
-            for k in ("stiffness", "held", "share", "step", "mass", "inertia", "r_to", "c", "c_free", "c_from", "c_at", "c_to", "c_best",
+            for k in ("stiffness", "unit", "full", "held", "share", "step", "mass", "inertia", "r_to", "c", "c_free", "c_from", "c_at", "c_to", "c_best",
                       "c_held", "spin_held", "v", "spin", "before", "q", "q_free", "q_from", "q_best", "q_held"):
                 t[k][:rigid].copy_(bodies.t[k])
                 bodies.t[k] = t[k][:rigid]
@@ -260,7 +279,19 @@ class Balance:
             struct.own = from_torch(torch.zeros((0, 3), device=device), dtype=wp.vec3)
             struct.alone = from_torch(double(0, 6))
             struct.reach = struct.most = struct.part = from_torch(torch.zeros(0, device=device))
+            struct.group = struct.carries = from_torch(torch.zeros(0, dtype=torch.int32, device=device))
+            struct.worst = struct.reach
+        self.objects, self.group = t["owner"], None  # of each point the object that it moves with
+        if bodies is not None and bodies.hung is not None:
+            self.objects = t["owner"].clone()
+            self.group = torch.arange(count, dtype=torch.int32, device=device)  # of each row the one that counts
+            self.struct.group = from_torch(self.group)
+            self.beside_owner = t["owner"].clone()  # with the network such objects are left to it and their bodies' own steps
+            self.struct_beside.owner = from_torch(self.beside_owner)
+            self.carries = torch.zeros(count, dtype=torch.int32, device=device)
+            self.struct_beside.carries, self.struct_beside.worst = from_torch(self.carries), bodies.hung.worst_wp
         self.alone, self.reach, self.most, self.part = double(rigid, 6), torch.zeros(count, device=device), torch.zeros(1, device=device), torch.zeros(1, device=device)
+        self.limit = torch.zeros(count, device=device)  # how far a sheet goes as a whole in one iteration, m. 0: not a sheet
         self.inert = torch.zeros((count, 21), dtype=torch.int64, device=device)
         self.net = torch.zeros((count * LANES, 8), dtype=torch.int64, device=device)
         self.struct.inert, self.struct.net = from_torch(self.inert), from_torch(self.net)
@@ -271,7 +302,7 @@ class Balance:
         self.lead = torch.full((count,), -1, dtype=torch.int32, device=device)  # of each soft object the point nearest its middle
         self.move, self.share = torch.zeros((points, 3), device=device), torch.ones(1, device=device)
         self.asked = torch.zeros((points, 3), device=device)  # where the network and this want the points of soft objects
-        self.no_orders = torch.zeros(3, dtype=torch.int32, device=device)
+        self.no_orders = torch.zeros(4, dtype=torch.int32, device=device)
         self.no_vectors, self.no_planes = torch.zeros((0, 3), device=device), torch.zeros((0, 0, 3), device=device)
 
         self.fit(solver)
@@ -279,7 +310,7 @@ class Balance:
     def fit(self, solver):
         """For another mesh of the same sizes. The captured graph follows. Of too many pieces the smallest go without."""
         model = solver.model
-        owner, lead, reach, stiff = solver.free or free_objects(model)
+        owner, lead, reach, stiff = solver.free or free_objects(model, solver.bodies)
         solver.free = None
         n = min(len(lead), self.count - self.rigid)
         owner = torch.as_tensor(np.where((owner >= 0) & (owner < n), owner + self.rigid, -1), dtype=torch.int32, device=self.device)
@@ -288,17 +319,66 @@ class Balance:
         self.t["point"].copy_(torch.where(owner >= 0, model.vertex_mass.reshape(-1).double() / model.config.dt**2, 0.0))
         self.lead.fill_(-1)
         self.lead[self.rigid:self.rigid + n] = torch.as_tensor(lead[:n], dtype=torch.int32, device=self.device)
+        self.limit.zero_()
+        self.limit[self.rigid:self.rigid + n] = torch.as_tensor(np.where(stiff[:n] > 0, 0.0, GENTLY * model.config.dt**2), dtype=torch.float32, device=self.device)
         self.reach.zero_()
         self.reach[self.rigid:self.rigid + n] = torch.as_tensor(reach[:n], dtype=torch.float32, device=self.device)
+        if self.group is not None:
+            owner = self._united(owner, solver)
+            self.t["point"].masked_fill_(owner < 0, 0.0)
+        weight = torch.zeros(self.count, dtype=torch.float64, device=self.device).index_add_(
+            0, owner.clamp_min(0).long(), self.t["point"].double() * (owner >= 0)).clamp_min(1.0e-30)
+        own = finer(units(FASTEST * weight * model.config.dt, 4 * weight, self.reach), weight, self.reach)
+        self.t["unit"][self.rigid:].copy_(own[self.rigid:])
         if solver.bodies is not None:
             theirs = solver.bodies.t["owner"]
             owner = torch.where(theirs >= 0, theirs, owner)
             self.kind.masked_fill_(theirs >= 0, 3)
-            first = int(solver.bodies.t["first"])
             self.t["local"].zero_()
-            self.t["local"][first:first + solver.bodies.points].copy_(solver.bodies.t["local"])
+            self.t["local"][solver.bodies.t["index"].long()] = solver.bodies.t["local"]
         self.t["owner"].copy_(owner)
+        if self.group is not None:
+            self._join(owner, own, weight, solver)
         self.current = True
+
+    def _united(self, owner, solver):
+        """Soft objects that hang on the same body move as one: all have the number of the first."""
+        bodies = solver.bodies
+        on = torch.where(bodies.t["owner"] >= 0, bodies.t["owner"], owner)
+        corners = on[solver.model.tets[bodies.hung.cells.long()].long()].cpu().numpy()
+        soft = np.repeat(corners.max(1), 4)
+        some = (corners.ravel() >= 0) & (corners.ravel() < self.rigid) & (soft >= self.rigid)
+        pairs = np.unique(np.stack((corners.ravel()[some], soft[some]), 1), axis=0)
+        _, ids = connected_components(coo_matrix((np.ones(len(pairs)), tuple(pairs.T)), (self.count, self.count)), directed=False)
+        first = np.full(self.count, self.count)
+        np.minimum.at(first, ids[self.rigid:], np.arange(self.rigid, self.count))
+        number = np.arange(self.count)
+        number[self.rigid:] = first[ids[self.rigid:]]
+        number = torch.as_tensor(number, dtype=owner.dtype, device=owner.device)
+        return torch.where(owner >= 0, number[owner.clamp_min(0).long()], owner)
+
+    def _join(self, owner, own, weight, solver):
+        """Which bodies are parts of a soft object: those of which cells hang."""
+        bodies = solver.bodies
+        torch.arange(self.count, out=self.group)
+        self.carries[:self.rigid].copy_(bodies.hung.carries)
+        corners = owner[solver.model.tets[bodies.hung.cells.long()].long()]
+        soft = corners.amax(1, keepdim=True).expand_as(corners)  # soft objects come after the bodies
+        some = (corners >= 0) & (corners < self.rigid) & (soft >= self.rigid)
+        self.group[corners[some].long()] = soft[some].to(torch.int32)
+        self.objects.copy_(torch.where(owner >= 0, self.group[owner.clamp_min(0).long()], owner))
+        parts = (self.group != torch.arange(self.count, device=self.device)).nonzero().flatten()
+        whole = self.group[parts].long()
+        with_parts = torch.isin(self.objects, self.group[parts])
+        self.kind.masked_fill_(with_parts, 2)  # whatever touches one asks for whole objects
+        self.beside_owner.copy_(torch.where(with_parts & (owner >= self.rigid), -1, owner))
+        weight = weight.index_add(0, whole, self.t["mass"][parts] / solver.model.config.dt**2)
+        reach = self.reach.double()
+        reach[whole] = reach[whole].clamp_min(bodies.t["local"].norm(dim=1).max())
+        own = finer(units(FASTEST * weight * solver.model.config.dt, 4 * weight, reach), weight, reach)
+        self.t["unit"][whole] = own[whole]
+        for k in range(2):
+            self.t["unit"][:, k].scatter_reduce_(0, whole, self.t["unit"][parts, k], "amin")
 
     def launch(self, kernel, count, inputs, **options):
         with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
@@ -311,7 +391,7 @@ class Balance:
         stride = max(min(most, THREADS), self.points)
         static, vec, seen = solver.base_energy.static, lambda a: from_torch(a, dtype=wp.vec3), from_torch(self.seen)
         config = solver.model.config
-        self.launch(_near, stride, [self.struct.owner, from_torch(self.kind), vec(x), vec(velocity),
+        self.launch(_near, stride, [from_torch(self.objects), from_torch(self.kind), vec(x), vec(velocity),
                                     *map(vec, self.planes(planes)), config.body_contact_radius, config.dt, static[1], static[6], *map(from_torch, (
             pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)), stride, seen])
         self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, config.dt, near, running, beside])
@@ -336,12 +416,22 @@ class Balance:
             config.cloth_contact_stiffness, friction, energy.friction_table, config.friction_eps * config.dt,
             solver.config.edge_eps, from_torch(pair_counts), energy._drift_stats_wp, from_torch(pairs.bucket_ends),
             float(pairs.bucket_radius), stride])
-        self.launch(_newton, MOST, [struct, config.dt, orders], block_dim=MOST)
+        together = self.group is not None and struct is self.struct
+        if together:
+            joined.gather(self.launch, struct, self.rigid, self.count, config.dt)
+        if solver.bodies is not None and solver.bodies.hung is not None:
+            solver.bodies.hung.hold(self.launch, struct, solver, x)
+        self.launch(_newton, MOST, [struct, config.dt, orders, solver.guard.tolerance], block_dim=MOST)
+        if together:
+            joined.along(self.launch, struct, self.rigid)
+        elif self.group is not None:
+            solver.bodies.hung.tell(self.launch, solver.guard)
 
     def step(self, solver, x, start, gradient, planes, snapshot, pair_counts, wanted):
         """An iteration without the network: moves x."""
         vec = lambda a: from_torch(a, dtype=wp.vec3)
         self.solve(self.struct, from_torch(self.no_orders), solver, x, start, gradient, planes, snapshot.contacts, pair_counts)
+        self.launch(_gently, self.count, [self.struct, from_torch(self.limit), from_torch(self.reach)])
         self.launch(_carry, self.points, [self.struct, self.rigid, vec(x), vec(self.move), from_torch(self.share)])
         dat = solver.dat
         dat.project(snapshot, self.move, x, pair_counts=pair_counts, refresh_out=wanted, relative=True)
@@ -390,16 +480,32 @@ def may_be_stiff(model, piece=None, apart=None):
     return apart | (torch.where((size >= 4) & (held == 0) & (mass > 0), stiff, 0.0) > 0.9 * STIFF).any()
 
 
-def free_objects(model):
+def finer(unit, weight, reach):
+    """units() for objects of weight (mass / dt^2) and reach, with more to a N/m where one is so small that its resistance to a
+    turn would round to a few units or none. That of a crumb of foam 5 mm across did: the matrix had nothing on its diagonal
+    there, and its points were nowhere after the first solve. What a contact adds still fits: the sums hold 1e9 N/m and more."""
+    turn = torch.log2((weight * reach.double() ** 2).clamp_min(1.0e-20))
+    few = (turn + torch.log2(unit[:, 1].double()) < COARSE[0]) & (weight > 1.0e-20) & (reach > 0)
+    unit[:, 1] = torch.where(few, torch.ldexp(torch.ones_like(turn), (COARSE[1] - turn).ceil().clamp(max=31).int()), unit[:, 1].double()).float()
+    return unit
+
+
+def free_objects(model, bodies=None):
     """The number of the object that each vertex belongs to, the largest first, and -1 for objects with pins and what
     is too small to turn. And of each object the vertex nearest its middle, how far the others are from it, and
     how stiff it is: the square of the cells that a push gets through in one time step."""
     host = lambda a: a.cpu().numpy()
     n, edges = len(model.rest), host(model.edges)
     links = [edges] if model.tets is None else [edges, *(host(model.tets)[:, [0, k]] for k in (1, 2, 3))]
+    if model.ties is not None:
+        links += [host(model.ties)[:, [0, k]] for k in range(1, 5)]
     a, b = np.concatenate(links).T
     pieces, ids = connected_components(coo_matrix((np.ones(len(a)), (a, b)), (n, n)), directed=False)
-    size, pins = np.bincount(ids, minlength=pieces), np.bincount(ids, host(model.pinned), pieces)
+    pinned = host(model.pinned)
+    size, pins = np.bincount(ids, minlength=pieces), np.bincount(ids, pinned, pieces)
+    if bodies is not None and bodies.hung is not None:  # points on bodies are pins only in the model
+        on_body = host(bodies.t["owner"]) >= 0
+        pins = np.bincount(ids, np.asarray(pinned, bool).reshape(-1) & ~on_body, pieces) + (np.bincount(ids, ~on_body, pieces) == 0)
     free = np.flatnonzero((size >= 4) & (pins == 0))
     order = free[np.argsort(-size[free], kind="stable")]
     number = np.full(pieces, -1)
@@ -421,4 +527,4 @@ def free_objects(model):
         of, volume = ids[host(model.tets)[:, 0]], host(model.tet_volume)
         cell2 = np.maximum(np.bincount(of, volume, pieces) / size, 1e-30) ** (2 / 3)
         stiff = np.bincount(of, volume * modulus, pieces) / weight * model.config.dt**2 / cell2
-    return number[ids], lead[order], reach[order], stiff[order]
+    return number[ids], lead[order], reach[order], stiff[order]  # stiff: 0 for cloth

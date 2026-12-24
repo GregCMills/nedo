@@ -11,6 +11,12 @@ this is a watchdog: the network does as it likes, and the point with the smalles
 kept. When the force is more than LIMIT times that, and large in itself, the next move goes back
 there, through the contact limiter like any other, and the solver goes on with a quarter of the step
 size it had there. Steps in which this does not happen keep every bit.
+
+It also says when a time step is solved: when no free point is left with a force of more than `tolerance`
+times its weight. The force left over divided by a point's mass, times the time step squared, is how far it
+would still move the point if nothing else held it. So it bounds the error that is left, and in weights it
+means the same at every size, mesh and time step. The largest and not the average, so that a small thing
+that is hit counts in a scene where much else rests. rigid.py asks the same of each hard body.
 """
 import math
 
@@ -38,8 +44,14 @@ _FLOOR = wp.constant(2)  # FLOOR times the weight: a smaller force is no reason 
 _KEEP = wp.constant(0)  # the current point is the best so far
 _BACK = wp.constant(1)  # go back
 _ACTED = wp.constant(2)  # it went back in this time step
+SOLVED = wp.constant(3)  # the current point is good enough, so the time step ends with this move
 _STEPS = wp.constant(0)  # time steps in which it went back
 _UNSOLVED = wp.constant(1)  # of those, the ones that ended by going back
+_SPENT = 2  # iterations of the fused network
+_DOWN = 3  # straight steps turned down (linear.py)
+_HARD = 4  # time steps that got more iterations for a hard landing (linear.py)
+_OUT = 5  # time steps without one, as those before were turned down
+_PUSHED = 6  # time steps that got more iterations as a rigid body was pushed
 
 
 @wp.kernel
@@ -102,30 +114,60 @@ _counts = {}  # one pair of counters per device, for all solvers since the progr
 def went_back():
     """(time steps in which a solver went back to its best point, how many of them ended by it),
     since the program started. It waits for the GPU."""
-    totals = [counts.tolist() for counts in _counts.values()]
+    totals = [counts[:2].tolist() for counts in _counts.values()]
     return tuple(map(sum, zip(*totals))) if totals else (0, 0)
+
+
+def turned_down():
+    """Time steps whose straight step (linear.py) would have made the energy rise, except in hard landings, since the program started."""
+    return sum(int(counts[_DOWN]) for counts in _counts.values())
+
+
+def hard_landings():
+    """Time steps that got more iterations for a hard landing (linear.py), since the program started."""
+    return sum(int(counts[_HARD]) for counts in _counts.values())
+
+
+def pushed():
+    """Time steps that got more iterations only because a rigid body was pushed (linear.py), since the program started."""
+    return sum(int(counts[_PUSHED]) for counts in _counts.values())
+
+
+def left_out():
+    """Time steps without a straight step, as the ones before had been turned down (linear.py), since the program started."""
+    return sum(int(counts[_OUT]) for counts in _counts.values())
+
+
+def spent():
+    """Iterations of recorded solvers since the program started. It waits for the GPU."""
+    return sum(int(counts[_SPENT]) for counts in _counts.values())
 
 
 class Guard:
     """The buffers for one solver. Captured graphs hold their addresses."""
 
-    def __init__(self, model):
+    def __init__(self, model, tolerance=0.0, gravity=_GRAVITY):
         wp.init()
         device = model.rest.device
-        self.device = device
+        # Weights are at 9.81 m/s^2. Under weaker gravity motion is gentler and the tolerance shrinks with it, down to a tenth.
+        share = min(1.0, max(0.1, abs(float(gravity)) / _GRAVITY))
+        self.device, self.tolerance = device, float(tolerance) * share
         self.best = model.rest.new_zeros((len(model.rest), 3))
         self.best_scale = model.rest.new_zeros((1, 3))
         self.sizes = model.rest.new_zeros(3)
-        self.orders = torch.zeros(3, dtype=torch.int32, device=device)
+        self.orders = torch.zeros(4, dtype=torch.int32, device=device)
         self.best_wp, self.orders_wp = from_torch(self.best, dtype=wp.vec3), from_torch(self.orders)
         if device not in _counts:
-            _counts[device] = torch.zeros(2, dtype=torch.int32, device=device)
+            _counts[device] = torch.zeros(7, dtype=torch.int32, device=device)
         self.counts = _counts[device]
+        self.light = model.rest.new_zeros(len(model.rest))  # one over the weight of each free point
         self.refit(model)
 
     def refit(self, model):
         """Start afresh, on the masses of this model. Nothing here waits for the GPU, and pinned
         vertices at the end change no bit."""
+        weight = _GRAVITY * model.vertex_mass.reshape(-1) * ~model.pinned
+        self.light.copy_(torch.where(weight > 0, 1.0 / torch.where(weight > 0, weight, 1.0), 0.0))
         weight = FLOOR * _GRAVITY * model.vertex_mass.reshape(-1) * ~model.pinned
         peak = weight.amax()
         shares = (weight / torch.where(peak > 0, peak, 1.0)).square()
@@ -147,7 +189,7 @@ class Guard:
 
     def buffers(self, clock):
         """What the fused network needs to judge by itself, in one of its kernels."""
-        return self.sizes, self.best_scale, self.orders, self.counts, clock, LIMIT
+        return self.sizes, self.best_scale, self.orders, self.counts, clock, LIMIT, self.tolerance
 
     def judge(self, network, history, updated, pinned, clock):
         """For networks that cannot do it themselves, and the plain loop.

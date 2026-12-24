@@ -97,7 +97,7 @@ class Solver:
         if self.body_query is not None:
             base_energy.set_obstacles(self.body_query.components)
         self.set_friction = base_energy.set_friction
-        self.guard = Guard(model)
+        self.guard = Guard(model, self.config.tolerance, model.config.gravity)
         # Only cloth needs the limit on the step scale (nn/network.py, tied_scale).
         self.most_cut = (MOST_CUT * model.has_cloth())[None].to(model.rest.dtype)
         self.flight = None
@@ -173,18 +173,24 @@ class Solver:
             self.iteration_graph.resident = self.iteration_graph.snapshot_source = None
             if self.iteration_graph.balance is not None:
                 self.iteration_graph.balance.current = False
+            if self.iteration_graph.linear is not None:
+                self.iteration_graph.linear.current = False
 
     def fitted(self):
         """Wait for the last load() and raise OutOfRoom if its mesh did not fit. Call it as late as you can,
         while the GPU works."""
         from .room import OutOfRoom
 
-        degree, pins, close, stiff = self._asked.tolist()
+        graph = self.iteration_graph
+        linear = None if graph is None else graph.linear
+        if linear is not None and not linear.current:
+            linear.fit(self)
+        asked = self._asked if linear is None else torch.cat((self._asked, linear.count[None].to(self._asked.dtype)))
+        degree, pins, close, stiff, *blocks = asked.tolist()
         for full, name in ((degree > self.room.degree, "neighbours"), (pins > self.room.pins, "pins"),
-                           (close, "pairs too close to collide")):
+                           (close, "pairs too close to collide"), (blocks and blocks[0] > linear.most, "the matrix")):
             if full:
                 raise OutOfRoom(name)
-        graph = self.iteration_graph
         if graph is not None and graph.query is not None and (stiff or graph.balance is not None):
             if Balance.lacks(graph.balance, self):
                 raise OutOfRoom("whole objects")
@@ -449,7 +455,7 @@ class Solver:
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
         if self.config.cuda_graph and not self.network.training:
-            from .graph import _OVERFLOW, ITER_INDEX
+            from .graph import _LIMIT, _OVERFLOW, ITER_INDEX
 
             self.inference_network()
             graph = self.iteration_graph
@@ -477,7 +483,7 @@ class Solver:
                     self.energy.targets = control.attachment_targets
                 state.collision_snapshot = self.detect(state.candidate)
                 return self._step_graph(
-                    state, control,
+                    state, control, limit=graph.last_status[_LIMIT],
                     body_stiffness=body_stiffness,
                     cloth_stiffness=cloth_stiffness,
                     compute_energy=compute_energy,
@@ -578,13 +584,16 @@ class Solver:
             )
         return terms
 
-    def _step_graph(self, state, control, *, body_stiffness, cloth_stiffness, compute_energy):
-        from .graph import IterationGraph
+    def _step_graph(self, state, control, *, limit=0, body_stiffness, cloth_stiffness, compute_energy):
+        """limit: how many iterations the step has been given, if it has begun: more than usual after some solves (linear.py)."""
+        from .graph import _LIMIT, IterationGraph
 
         key = (body_stiffness, cloth_stiffness)
         graph = self.iteration_graph
         loaded = False
-        while state.iteration < self.config.iterations:
+        if state.iteration == 0:
+            limit = self.config.iterations
+        while state.iteration < limit:
             if graph is None or graph.key != key or not graph.fits(state.collision_snapshot):
                 if loaded:
                     graph.store(state)
@@ -600,7 +609,9 @@ class Solver:
                 loaded = True
             else:
                 graph.load_snapshot(state.collision_snapshot)
-            state.iteration, refresh = graph.run()
+            state.iteration, refresh = graph.run(limit)
+            if state.iteration > 0:  # else the step begins anew, and may be given more again
+                limit = graph.last_status[_LIMIT]
             state.candidate = graph.state.candidate
             if refresh:
                 state.collision_snapshot = self.detect(state.candidate)

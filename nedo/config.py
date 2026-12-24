@@ -69,6 +69,9 @@ class SolverConfig:
     grid_row_reserve: tuple[int, int] | None = None
     graph_pair_reserve: tuple[int, int] | None = None
     collision_backend: str = "grid"
+    # A recorded time step ends early once no force left over is larger than this, in weights of the point it acts on
+    # (solver/guard.py). 0: it always takes all iterations.
+    tolerance: float = 0.0
 
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting"):

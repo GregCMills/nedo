@@ -26,6 +26,7 @@ SQUARES = tl.constexpr(96)  # their places in POOL, behind the pooled features: 
 FOURTHS = tl.constexpr(100)  # and fourth powers, 4 further as in `fused_update`
 MIN_LOG_SCALE = tl.constexpr(-20.0)
 SHRINK = tl.constexpr(-1.3862943611198906)  # log(0.25), as in solver/guard.py
+LEAST = tl.constexpr(2)  # iterations in a time step, however little there is to do
 
 
 @triton.jit
@@ -66,7 +67,7 @@ def _gelu(x):
 # which takes seconds each time. So nothing that counts vertices may be either: a scene would wait for it
 # at its first run, and at every new size of its mesh.
 @triton.jit(do_not_specialize=("N",))
-def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.constexpr):
+def fused_reduce(G, PIN, LIGHT, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.constexpr, WATCH: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, 4)
@@ -82,6 +83,9 @@ def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.const
         tl.store(STAT + pid, peak)
         tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
         tl.store(STAT + 2 * PARTS + pid, tl.sum(free.to(tl.float32), 0))
+        if WATCH:  # the largest force on a point in its weights, squared (solver/guard.py)
+            weights = raw * tl.load(LIGHT + rows, valid, 0.0)[:, None]
+            tl.store(STAT + 3 * PARTS + pid, tl.max(tl.sum(weights * weights, 1), 0))
     if pid == 0:
         tl.store(POOL + tl.arange(0, 128), tl.zeros((128,), tl.int64))
 
@@ -200,7 +204,7 @@ def _tied(log_scale, squares, fourths, LEAST_MOVE, most_cut):
 
 
 @triton.jit
-def _watch(size, before, wanted, SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT):
+def _watch(size, worst, before, wanted, SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT, TOLERANCE):
     """solver/guard.py's `_judge`, in the kernel that has the force and the step size at hand: a
     launch of its own cost 3 to 5% of a time step. Returns the step size to go on with."""
     done = tl.load(CLOCK)
@@ -223,12 +227,15 @@ def _watch(size, before, wanted, SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT
     tl.store(ORDERS, keep.to(tl.int32))
     tl.store(ORDERS + 1, back)
     tl.store(ORDERS + 2, tl.maximum(acted, back))
+    solved = fine & (worst < TOLERANCE * TOLERANCE) & (done + 1 >= LEAST)
+    tl.store(ORDERS + 3, solved.to(tl.int32))
+    tl.store(COUNTS + 2, tl.load(COUNTS + 2) + 1)
     return tl.where(fine, wanted, scale)
 
 
 @triton.jit(do_not_specialize=("N", "NPARTS"))
 def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, STAT, LEAST_MOVE, MOST_CUT, N, NPARTS,
-                 SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT,
+                 SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT, TOLERANCE,
                  PARTS: tl.constexpr, ROWS: tl.constexpr, WATCH: tl.constexpr):
     part = tl.arange(0, PARTS)
     free = tl.maximum(tl.sum(tl.load(STAT + 2 * PARTS + part, part < NPARTS, 0.0), 0), 1.0)
@@ -250,8 +257,9 @@ def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, STAT, LE
             peaks = tl.load(STAT + part, part < NPARTS, 0.0)
             shares = tl.load(STAT + PARTS + part, part < NPARTS, 0.0)
             size = tl.sqrt(tl.sum(shares * peaks * peaks, 0) / free)
-            opened = _watch(size, before, opened,
-                            SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT)
+            worst = tl.max(tl.load(STAT + 3 * PARTS + part, part < NPARTS, 0.0), 0)
+            opened = _watch(size, worst, before, opened,
+                            SIZES, BEST_SCALE, ORDERS, COUNTS, CLOCK, LIMIT, TOLERANCE)
         tl.store(LS_NEW + col, opened, col < 3)
     rows = pid * ROWS + tl.arange(0, ROWS)
     mask = (rows < N)[:, None] & (col < 3)[None, :]
@@ -370,7 +378,7 @@ class FusedOptimizer:
         self.stat_rows, self.parts_padded = rows, parts
         self.launched = triton.cdiv(vertices, rows)
         self.parts = min(self.launched, parts)
-        self.stat = torch.zeros(3 * self.parts_padded, device=device)
+        self.stat = torch.zeros(4 * self.parts_padded, device=device)
         self.h0 = torch.zeros(padded, WIDTH, dtype=torch.float16, device=device)
         # Extra zero row at index `padded` acts as a sentinel for padded neighbor slots.
         self.v = torch.zeros(padded + 1, WIDTH, dtype=torch.float16, device=device)
@@ -435,7 +443,8 @@ class FusedOptimizer:
         blocks = (triton.cdiv(n, self.block),)
         kernels = (
             (fused_reduce, (self.launched,), dict(num_warps=4), (
-                gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded, self.stat_rows)),
+                gradient, pinned_u8, self.stat if guard is None else guard.light, raw, self.stat, self.pool, n,
+                self.parts_padded, self.stat_rows, guard is not None)),
             (fused_encode, blocks, dict(num_warps=self.warps, num_stages=1), (
                 raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
                 self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v,
@@ -448,7 +457,7 @@ class FusedOptimizer:
                 self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
                 update, log_scale, self.stat, learned.LEAST_MOVE,
                 self.most_cut if most_cut is None else most_cut, n, self.parts,
-                *(guard.buffers(clock) if guard is not None else (*[self.stat] * 5, 0.0)),
+                *(guard.buffers(clock) if guard is not None else (*[self.stat] * 5, 0.0, 0.0)),
                 self.parts_padded, 512, guard is not None)),
         )
         if not self.compiled:

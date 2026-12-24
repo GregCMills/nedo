@@ -21,6 +21,8 @@ from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, S
 from ..warp_utils import from_torch, recording, stream_from_torch
 from .balance import EACH, LAST, Balance
 from .flight import OPENING
+from .guard import SOLVED
+from .linear import Linear
 
 # Status buffer layout shared between Python and captured Warp kernels.
 ITER_INDEX = wp.constant(0)
@@ -57,8 +59,8 @@ def _reset_step_status(status: wp.array[int], prepare_pending: wp.array[int], fi
 @wp.kernel(enable_backward=False)
 def _maybe_finish(candidate: wp.array[wp.vec3], positions: wp.array[wp.vec3],
                   velocity: wp.array[wp.vec3], previous_velocity: wp.array[wp.vec3],
-                  status: wp.array[int], finish_flag: wp.array[int], dt: float, total_iters: int):
-    if finish_flag[0] == 0 or status[ITER_INDEX] != total_iters or status[_REFRESH] != 0:
+                  status: wp.array[int], finish_flag: wp.array[int], dt: float):
+    if finish_flag[0] == 0 or status[ITER_INDEX] != status[_LIMIT] or status[_REFRESH] != 0:
         return
     i = wp.tid()
     previous_velocity[i] = velocity[i]
@@ -94,6 +96,8 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
     if i == 0:
         status[ITER_INDEX] += 1
         status[_REFRESH] = refresh[0]
+        if orders[SOLVED] != 0 and wanted[0] == 0 and refresh[0] == 0:
+            status[ITER_INDEX] = status[_LIMIT]  # solved well enough: as if all iterations were done
         condition[0] = wp.int32(status[ITER_INDEX] < status[_LIMIT] and status[_REFRESH] == 0)
         running[0] = wp.int32(condition[0] != 0 and wanted[0] == 0)
         if near[0] != 0:  # with whole objects (balance.py), so in the other loop
@@ -293,6 +297,7 @@ class IterationGraph:
         else:
             self.query = None
         self.balance = None if self.query is None else Balance.of(solver)
+        self.linear = None if self.query is None else Linear(solver)
         self.no_cloth_contact = solver.dat is None and solver.model.config.cloth_contact_stiffness == 0.0
         self.prepare_in_graph = (self.query is not None and solver.config.reuse_contacts) or self.no_cloth_contact
 
@@ -324,8 +329,7 @@ class IterationGraph:
     def _launch_finish(self):
         state = self.state
         if self.solver.bodies is not None:
-            self.solver.bodies.finish(self.solver.model.config.dt, self.status_wp, self.finish_flag_wp,
-                                      int(self.solver.config.iterations))
+            self.solver.bodies.finish(self.solver.model.config.dt, self.status_wp, self.finish_flag_wp)
         wp.launch(
             _maybe_finish,
             len(state.positions),
@@ -337,7 +341,6 @@ class IterationGraph:
                 self.status_wp,
                 self.finish_flag_wp,
                 float(self.solver.model.config.dt),
-                int(self.solver.config.iterations),
             ],
         )
 
@@ -358,6 +361,8 @@ class IterationGraph:
             self.iteration(True)
             self.whole_objects()
             self._launch_due()
+        if self.linear is not None:
+            self.straight()
         if self.query is not None:
             self.refresh()
         self.finish_flag.zero_()
@@ -375,6 +380,9 @@ class IterationGraph:
             wp.capture_while(self.condition_wp, self.iteration, stream=warp_stream)
         else:
             self.running.fill_(1)
+            if self.linear is not None:
+                due = self.linear.whether(self.solver, self.condition_wp, self.status_wp, ITER_INDEX, _LIMIT)
+                wp.capture_if(due, self.straight, stream=warp_stream)
             wp.capture_while(self.condition_wp, self._iterate_and_refresh, stream=warp_stream)
             if self.balance is not None:
                 self._launch_due()
@@ -414,6 +422,36 @@ class IterationGraph:
         self.balance.step(solver, state.candidate, state.positions, gradient, self.body, self.snapshot, self.pair_counts, self.wanted)
         wp.capture_if(self.wanted_wp, self.refresh)
 
+    def gradient(self):
+        state = self.state
+        return self.energy.gradient(
+            state.candidate,
+            state.inertial,
+            state.positions,
+            self.body,
+            cloth_pairs=self.pairs,
+            pair_counts=self.pair_counts,
+            body_stiffness=self.body_stiffness,
+            cloth_stiffness=self.cloth_stiffness,
+            reference=self.snapshot.reference,
+        )
+
+    def straight(self):
+        """The straight step (linear.py) and the first iteration, which needs the gradient that says whether to keep it."""
+        state, solver = self.state, self.solver
+        move = self.linear.solve(solver, state.candidate, state.positions, self.gradient(), self.body, self.pairs, self.pair_counts,
+                                 body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness)
+        projection = solver.dat.project(self.snapshot, move, state.candidate, pair_counts=self.pair_counts, refresh_out=self.wanted,
+                                        relative=True)
+        state.candidate.copy_(projection.positions)
+        wp.capture_if(self.wanted_wp, self.refresh)
+        gradient = self.gradient()
+        stale = self.linear.weigh(solver, state.candidate, gradient, self.status_wp, _LIMIT, self.wanted_wp)
+        wp.capture_if(wp.from_torch(stale), self.refresh)
+        self.iteration(gradient=gradient)
+        if self.balance is not None:  # else the loop begins with it
+            wp.capture_if(self.wanted_wp, self.refresh)
+
     def mark_resident(self, state):
         self.resident = (state, state.frame)
 
@@ -438,6 +476,8 @@ class IterationGraph:
             self.pair_counts.mul_(self.safe)  # none of too many
             self.pack_snapshot()
         self.status[_OVERFLOW].zero_()
+        if self.linear is not None:
+            self.linear.pause.zero_()
         self.snapshot_source, self.entered = None, True
         self.mark_resident(state)
         return True
@@ -505,6 +545,8 @@ class IterationGraph:
     def _fit_balance(self):
         if self.balance is not None and not self.balance.current:
             self.balance.fit(self.solver)
+        if self.linear is not None and not self.linear.current:
+            self.linear.fit(self.solver)
 
     def load(self, state, control):
         self.entered = False
@@ -542,6 +584,8 @@ class IterationGraph:
         self.load_controls(control)
         self.status[ITER_INDEX].fill_(state.iteration)
         self.status[_UPDATED].zero_()
+        if self.linear is not None and state.iteration == 0:
+            self.linear.pause.zero_()  # another run: nothing of what this solver did before counts
         self.prepare_pending.zero_()
         self.finish_flag.zero_()
         self.load_snapshot(state.collision_snapshot)
@@ -644,23 +688,14 @@ class IterationGraph:
             ],
         )
 
-    def iteration(self, beside=False):
-        """beside: with a step of whole objects on top of the network's (balance.py)."""
+    def iteration(self, beside=False, gradient=None):
+        """beside: with a step of whole objects on top of the network's (balance.py). gradient: if it is known."""
         state = self.state
         control = self.control
         solver = self.solver
         current = state.candidate
-        gradient = self.energy.gradient(
-            current,
-            state.inertial,
-            state.positions,
-            self.body,
-            cloth_pairs=self.pairs,
-            pair_counts=self.pair_counts,
-            body_stiffness=self.body_stiffness,
-            cloth_stiffness=self.cloth_stiffness,
-            reference=self.snapshot.reference,
-        )
+        if gradient is None:
+            gradient = self.gradient()
         judged = isinstance(self.network, FusedOptimizer)
         update, history = self.network(
             gradient=gradient[None],
@@ -779,8 +814,9 @@ class IterationGraph:
             self.solver.detector.buffers["vt"] = (self.query.vt.targets, self.query.vt.counts)
             self.solver.detector.buffers["ee"] = (self.query.ee.targets, self.query.ee.counts)
 
-    def run(self):
-        self.status[_LIMIT].fill_(self.solver.config.iterations)
+    def run(self, limit):
+        """limit: of the iterations of this time step. The first solve can raise it: last_status[_LIMIT]."""
+        self.status[_LIMIT].fill_(limit)
         self.condition.fill_(1)
         self.graph.replay()
         self.last_status = self.status.tolist()

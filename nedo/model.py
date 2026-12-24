@@ -42,6 +42,7 @@ class Model:
     friction_table: torch.Tensor | None = None
     friction_ids: torch.Tensor | None = None
     obstacle_friction_ids: torch.Tensor | None = None
+    ties: torch.Tensor | None = None  # a vertex of one object and four of another: held together by a force from outside
 
     def has_cloth(self) -> torch.Tensor:
         """Whether there is cloth: a face with a point that can move and belongs to no solid. What only moves as

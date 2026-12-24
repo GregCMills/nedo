@@ -160,6 +160,15 @@ def _count(p: Pieces, b: Bodies):
 
 
 @wp.kernel
+def _tie(p: Pieces, home: wp.array[wp.int32], leader: wp.array[wp.int32]):
+    """A hard body that soft cells hang on flies with them. home: the lowest of their points, or -1."""
+    k = wp.tid()
+    if home[k] >= 0 and p.count[0] <= MOST_PIECES:
+        p.group[k] = leader[k]
+        wp.atomic_min(p.group, p.slot[home[k]], leader[k])
+
+
+@wp.kernel
 def _bound(p: Pieces, b: Bodies, pinned: wp.array[wp.bool], mass: wp.array[float], positions: wp.array[wp.vec3],
            target: wp.array[wp.vec3]):
     i = wp.tid()
@@ -335,7 +344,7 @@ def pieces(model, rounds=None):
     """Of each point the lowest one that it hangs together with, and whether that could not be told in so many
     rounds. Without a number of rounds: until it is."""
     count = len(model.rest)
-    links = [model.edges.long()] + ([] if model.tets is None else [model.tets.long()])
+    links = [model.edges.long()] + ([] if model.tets is None else [model.tets.long()]) + ([] if model.ties is None else [model.ties])
     piece = torch.arange(count, device=model.rest.device)
     done = 0
     while True:
@@ -364,7 +373,10 @@ class Flight:
                       group_total=torch.zeros((MOST_PIECES, 4), dtype=torch.int64, device=device),
                       **{k: vectors() for k in ("lo", "hi", "way", "flight")})
         self.struct = Pieces()
-        for name, array in self.t.items():
+        ties = 0 if solver.bodies is None else solver.bodies.count
+        own = dict(self.t)
+        self.t.update(home=ints(ties), leader=ints(ties))
+        for name, array in own.items():
             setattr(self.struct, name, from_torch(array, dtype=wp.vec3 if array.ndim == 2 and array.is_floating_point() else None))
         self.longest, self.far, self.flies = torch.zeros(1, device=device), ints(1), ints(1)
         self.longest_wp, self.far_wp, self.flies_wp = map(from_torch, (self.longest, self.far, self.flies))
@@ -383,6 +395,25 @@ class Flight:
         piece = torch.where(alone & ~drops, -1, piece)  # spare room
         self.t["piece"].copy_(torch.where(apart, -1, piece))
         self.mass.copy_(model.vertex_mass.reshape(-1))
+        self.tie()
+
+    def tie(self):
+        """Tell the soft points of an object from those of its hard bodies (hung.py), which are pieces of their own that
+        fly with them."""
+        bodies = self.solver.bodies
+        if bodies is None or bodies.hung is None:
+            return
+        piece, owner = self.t["piece"].long(), bodies.t["owner"].long()
+        soft = (owner < 0) & (piece >= 0)
+        points = torch.arange(len(piece), device=self.device)
+        lowest = torch.full_like(piece, len(piece)).scatter_reduce(0, piece[soft], points[soft], "amin")
+        hard = owner >= 0
+        body = torch.full((bodies.count,), len(piece), device=self.device).scatter_reduce(0, owner[hard], piece[hard], "amin")
+        home, last = lowest[body], bodies.count
+        first = torch.full_like(piece, last).scatter_reduce(0, body, torch.arange(last, device=self.device), "amin")
+        self.t["home"].copy_(torch.where(home < len(piece), home, -1))
+        self.t["leader"].copy_(first[body])
+        self.t["piece"].copy_(torch.where(soft, lowest[piece.clamp_min(0)], piece))
 
     def launch(self, kernel, count, inputs):
         with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
@@ -417,6 +448,8 @@ class Flight:
         reach, alike = float(solver.config.query_radius), ALIKE * radius
         self.launch(_clear, MOST_PIECES, [p, hard])
         self.launch(_count, self.points, [p, b])
+        if bodies is not None and bodies.hung is not None:
+            self.launch(_tie, hard, [p, from_torch(self.t["home"]), from_torch(self.t["leader"])])
         self.launch(_bound, self.points, [p, b, self.pinned, from_torch(self.mass), vec(positions), vec(target)])
         self.launch(_head, MOST_PIECES, [p, b])
         for k in range(ROUNDS):

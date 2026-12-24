@@ -34,6 +34,8 @@ def _stitch_constraints(
 
 
 class StitchEnergy:
+    in_matrix = "stitches"  # solver/linear.py
+
     def __init__(self, base, indices, ratios, stiffness, attachment_ids, attachment_stiffness):
         wp.init()
         self.base = base
@@ -51,6 +53,13 @@ class StitchEnergy:
         self._ratios_wp = from_torch(self.ratios)
         self._ids_wp = from_torch(self.attachment_ids)
         self._empty_targets_wp = from_torch(self.empty_vectors, dtype=wp.vec3)
+
+    def ties(self):
+        """For the straight step: points, their shares, and how hard they are held together."""
+        r, ids = self.ratios[:, None], self.attachment_ids[:, None]
+        one, held = torch.ones_like(r), self.ratios.new_ones((len(ids), 1))
+        return [(self.indices, torch.cat((one, r - 1.0, -r), 1), self.stiffness * one[:, 0]),
+                (ids, held, self.attachment_stiffness * held[:, 0])]
 
     def _constraints(self, candidate, values, forces=None):
         if len(self.attachment_ids) and self.targets is None:

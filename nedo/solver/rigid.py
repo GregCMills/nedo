@@ -23,11 +23,16 @@ from ..warp_utils import KernelLauncher, from_torch, warp_stream
 
 wp.set_module_options({"enable_backward": False})
 
-_FORCE = wp.constant(wp.float64(2.0 ** 40))  # units of forces and torques
-_STIFF = wp.constant(wp.float64(2.0 ** 16))  # and of their derivatives
-_FROM_STIFF = wp.constant(2.0 ** -16)
+# What bodies add up is written in whole numbers of a unit that is a power of 2. An int64 holds 2^63 of them and then
+# changes its sign, so the unit follows from the mass (units): this many contacts of a body at once, each pressed
+# together to nothing, still add up to an eighth of that.
+CONTACTS = 2 ** 22
+_FULL = wp.constant(2.0 ** 61)  # a sum beyond this is reported
+MOST_FRICTION = 2.0  # coefficient that the units allow for
+FINEST = 40, 16  # powers of 2: into how many units a newton and a N/m are divided at most
 Part = wp.types.vector(length=27, dtype=wp.float32)  # one row of Bodies.sums
 LANES = 32
+HARD = 0.4  # of the tolerance is what a loose hard body may keep: 0.01 weights at the 0.025 of scenes
 MOST = 128  # bodies: _together works on them in one group of threads
 STOPS = 5.0  # m/s: a body that falls on a single point this fast is stopped within the contact distance
 
@@ -37,7 +42,10 @@ class Bodies:
     """c, q, v, spin: centre, turn, velocity and angular momentum at the start of the time step. Within it a
     body has got as far as `share` of its last `step`, a move and a turn, from c_from, q_from."""
     owner: wp.array[wp.int32]  # of each vertex of the model, -1 for none
-    first: wp.array[wp.int32]  # one number: the vertex that is their first point
+    index: wp.array[wp.int32]  # the vertex that each of their points is
+    carries: wp.array[wp.int32]  # whether cells hang on it (hung.py). Empty if on none
+    worst: wp.array[float]  # the largest force that is left on one of those
+    group: wp.array[wp.int32]  # whose row counts for each of them, if some are parts of a soft object (joined.py)
     lead: wp.array[wp.int32]  # of their points: whether it is its body's first
     local: wp.array[wp.vec3d]
     point: wp.array[float]  # with soft objects among them (balance.py): mass / dt^2 of each of these points
@@ -46,6 +54,8 @@ class Bodies:
     own: wp.array[wp.vec3]  # what the network is about to move each soft point by, if they are to allow for it
     mass: wp.array[wp.float64]
     stiffness: wp.array[float]  # of contacts with obstacles and other bodies
+    unit: wp.array[wp.vec2]  # how many units a newton has in the body's sums, and a N/m. Of two bodies the fewer count
+    full: wp.array[wp.int32]  # whether a sum has come near what an int64 holds
     inertia: wp.array[wp.mat33d]  # about the centre, in the body's own axes
     c: wp.array[wp.vec3d]
     q: wp.array[wp.quatd]
@@ -199,7 +209,7 @@ def _begin(b: Bodies, dt: wp.float64, damping: wp.float64, gravity: wp.float64):
 def _place(b: Bodies, origin: wp.array[wp.vec3], out: wp.array[wp.vec3]):
     """Where each point is now, or how far that is from origin if one is given."""
     i = wp.tid()
-    at = b.first[0] + i
+    at = b.index[i]
     k = b.owner[at]
     x = b.c_to[k] + b.r_to[k] * b.local[i]
     if b.share[k] < 1.0:
@@ -221,12 +231,19 @@ def whole(x: float, unit: float):
 
 
 @wp.func
-def add_part(b: Bodies, row: int, part: Part):
+def units_of(b: Bodies, one: int, other: int):
+    """Those of a row. What two bodies do to each other is one number for both."""
+    return wp.min(b.unit[one], b.unit[other])
+
+
+@wp.func
+def add_part(b: Bodies, one: int, other: int, part: Part):
     # Adding up among threads side by side first, with shuffles, took longer.
+    row, per = one * b.mass.shape[0] + other, units_of(b, one, other)
     for k in range(27):
-        unit = 65536.0
+        unit = per[1]
         if k < 6:
-            unit = 1099511627776.0
+            unit = per[0]
         if part[k] != 0.0:
             wp.atomic_add(b.sums, row, k, whole(part[k], unit))
     b.touch[row] = 1
@@ -322,20 +339,22 @@ def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.
     about, second = wp.min(one, other), wp.max(one, other)
     if one < 0 or other < 0:
         about, second = second, about
+    if about < 0:  # at the border of a rigid zone a face has points of a body and free ones: this end is free on both sides
+        return
     if about != one:  # what the other side feels
         n = -n
         slip = -slip
     arm = wp.vec3(wp.vec3d(middle) - b.c_at[about])
     k_all = stiffness
     part = Part()
-    row = about * b.mass.shape[0] + about
+    beside = about
     if second >= 0:
         # Stiffer than the forces already in the gradient: what is missing is added here.
         if b.stiffness[one] > 0.0 and b.stiffness[other] > 0.0:  # none for soft objects
             k_all = wp.max(stiffness, wp.max(b.stiffness[one], b.stiffness[other]))
         _, more = contact_potential(d, radius, k_all - stiffness)
         part = push(arm, slip_force(slip, n, friction * more, epsilon) - more * n)
-        row = about * b.mass.shape[0] + second
+        beside = second
     _, load = contact_potential(d, radius, k_all)
     along, across = 2.0 * k_all * (radius - d) / radius, grip(slip, n, friction * load, epsilon)
     part += resistance(arm, n, along, across)
@@ -351,8 +370,8 @@ def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.
         if b.stiffness[about] == 0.0:
             part += push(arm, change)
         elif second >= 0 and b.stiffness[wp.max(second, 0)] == 0.0:
-            add_part(b, second * b.mass.shape[0] + second, push(wp.vec3(wp.vec3d(middle) - b.c_at[second]), -change))
-    add_part(b, row, part)
+            add_part(b, second, second, push(wp.vec3(wp.vec3d(middle) - b.c_at[second]), -change))
+    add_part(b, about, beside, part)
 
 
 @wp.kernel(module="unique", module_options={"enable_backward": False})
@@ -369,7 +388,7 @@ def _collect(
     """Forces and matrices of all contacts of all bodies."""
     tid = wp.tid()
     if tid < b.local.shape[0]:
-        i = b.first[0] + tid
+        i = b.index[tid]
         body = wp.max(b.owner[i], 0)
         part = Part()
         soft = b.point.shape[0] > 0 and b.point[tid] > 0.0
@@ -396,12 +415,12 @@ def _collect(
         if soft:
             torque = wp.cross(arm, force)
             for k in range(3):
-                wp.atomic_add(b.net, body * LANES + tid % LANES, k, whole(force[k], 1099511627776.0))
-                wp.atomic_add(b.net, body * LANES + tid % LANES, 3 + k, whole(torque[k], 1099511627776.0))
+                wp.atomic_add(b.net, body * LANES + tid % LANES, k, whole(force[k], b.unit[body][0]))
+                wp.atomic_add(b.net, body * LANES + tid % LANES, 3 + k, whole(torque[k], b.unit[body][0]))
         else:
             part += push(arm, force)
         if b.owner[i] >= 0 and (not soft or part[6] != 0.0):
-            add_part(b, body * b.mass.shape[0] + body, part)
+            add_part(b, body, body, part)
     count = vertices.shape[0]
     if pair_counts.shape[0] > 0:
         count = int(pair_counts[0])
@@ -442,7 +461,6 @@ _SOLVE = r"""
     const int LIMIT = 40;
     const real SHARE = 1.0e-6f;    // of the energy at stake that may be left: 1e-3 of the way
     const real NEAR = 1.0e-8f;     // m: bodies this close to their places, on average, are there
-    const real UNIT = 1.0f / 65536.0f;
     auto pre = [&](const auto* u, const real* r, real* z) {  // u^T u z = r
         int d[6]; for (int i = 0, a = 0; i < 6; ++i) { d[i] = a - i; a += 6 - i; }  // u[i][j] at d[i] + j
         for (int i = 0; i < 6; ++i) { real s = r[i]; for (int m = 0; m < i; ++m) s -= u[d[m] + i] * z[m]; z[i] = s / u[d[i] + i]; }
@@ -451,6 +469,7 @@ _SOLVE = r"""
     auto beside = [&](int k, int o, real* c) {  // how body k feels body o move
         const int a = k < o ? k : o, b = k < o ? o : k;
         const wp::int64* from = sums.data + 27 * (a * count + b) + 6;
+        const real UNIT = 1.0f / wp::min(unit.data[a][1], unit.data[b][1]);
         real m[6][6], t[6][6];
         for (int i = 0; i < 6; ++i) for (int j = i; j < 6; ++j) m[i][j] = m[j][i] = UNIT * (real)*from++;
         // The second one's centre is `far` from the first one's: -m [1, -far x; 0, 1].
@@ -586,7 +605,7 @@ _SOLVE = r"""
 
 @wp.func_native(_SOLVE)
 def _together(tid: wp.int32, count: wp.int32, some: wp.int32, keep: wp.int32, back: wp.int32, factor: wp.array2d[wp.float32], right: wp.array2d[wp.float64],
-              sums: wp.array2d[wp.int64], touch: wp.array[wp.int32], at: wp.array[wp.vec3d], mass: wp.array[wp.float64], rate: wp.float64,
+              sums: wp.array2d[wp.int64], unit: wp.array[wp.vec2], touch: wp.array[wp.int32], at: wp.array[wp.vec3d], mass: wp.array[wp.float64], rate: wp.float64,
               step: wp.array2d[wp.float64]) -> wp.int32: ...
 
 
@@ -624,7 +643,7 @@ def set_part(b: Bodies, i: int, part: float):
 
 
 @wp.kernel(module="unique", grid_stride=False, module_options={"enable_backward": False})
-def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int]):
+def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
     """The bodies' step to where forces and inertia balance, if the soft points stayed where they are. Always
     MOST threads in one group."""
     i = wp.tid()
@@ -658,45 +677,55 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int]):
                 b.c_best[i] = c
                 b.q_best[i] = q
         else:
+            own_stiff, own_newton = 1.0 / b.unit[i][1], wp.float64(1.0 / b.unit[i][0])
             for k in range(6):
                 net = wp.int64(0)
                 for lane in range(LANES):
                     net += b.net[i * LANES + lane, k]
                     b.net[i * LANES + lane, k] = wp.int64(0)
-                b.right[i, k] = -wp.float64(net) / _FORCE
+                b.right[i, k] = -wp.float64(net) * own_newton
+                if wp.abs(float(net)) > _FULL:
+                    b.full[i] = 1
             slot = int(0)
             for r in range(3):
                 for k in range(r, 3):
-                    h[r, k] = float(b.inert[i, slot]) * _FROM_STIFF
+                    h[r, k] = float(b.inert[i, slot]) * own_stiff
                     slot += 1
                 for k in range(3):
-                    h[r, 3 + k] = float(b.inert[i, slot]) * _FROM_STIFF
+                    h[r, 3 + k] = float(b.inert[i, slot]) * own_stiff
                     slot += 1
             for r in range(3):
                 for k in range(r, 3):
-                    h[3 + r, 3 + k] = float(b.inert[i, slot]) * _FROM_STIFF
+                    h[3 + r, 3 + k] = float(b.inert[i, slot]) * own_stiff
                     slot += 1
         for o in range(count):
             row = wp.min(i, o) * count + wp.max(i, o)
             if held or b.touch[row] == 0:
                 continue
+            per = units_of(b, i, o)
+            stiff, newton = 1.0 / per[1], wp.float64(1.0 / per[0])  # exact, and far faster than to divide each number
             k3, u, w = wp.mat33(), wp.mat33(), wp.mat33()  # the matrix [k3, u; u^T, w]
             slot = int(6)
             for r in range(3):
                 for k in range(r, 3):
-                    k3[r, k] = float(b.sums[row, slot]) * _FROM_STIFF
+                    k3[r, k] = float(b.sums[row, slot]) * stiff
                     k3[k, r] = k3[r, k]
                     slot += 1
                 for k in range(3):
-                    u[r, k] = float(b.sums[row, slot]) * _FROM_STIFF
+                    u[r, k] = float(b.sums[row, slot]) * stiff
                     slot += 1
             for r in range(3):
                 for k in range(r, 3):
-                    w[r, k] = float(b.sums[row, slot]) * _FROM_STIFF
+                    w[r, k] = float(b.sums[row, slot]) * stiff
                     w[k, r] = w[r, k]
                     slot += 1
-            f = wp.vec3d(wp.float64(b.sums[row, 0]), wp.float64(b.sums[row, 1]), wp.float64(b.sums[row, 2])) / _FORCE
-            t = wp.vec3d(wp.float64(b.sums[row, 3]), wp.float64(b.sums[row, 4]), wp.float64(b.sums[row, 5])) / _FORCE
+            f = wp.vec3d(wp.float64(b.sums[row, 0]), wp.float64(b.sums[row, 1]), wp.float64(b.sums[row, 2])) * newton
+            t = wp.vec3d(wp.float64(b.sums[row, 3]), wp.float64(b.sums[row, 4]), wp.float64(b.sums[row, 5])) * newton
+            # No number of such a matrix is larger than the largest on its diagonal.
+            slope = wp.max(wp.max(wp.get_diag(k3)), wp.max(wp.get_diag(w)))
+            pull = wp.max(wp.max(wp.abs(wp.vec3(f))), wp.max(wp.abs(wp.vec3(t))))
+            if slope > _FULL * stiff or pull > _FULL * float(newton):
+                b.full[i] = 1
             if o < i:  # the opposite force, and all of it about this body's centre
                 far = b.c_at[o] - b.c_at[i]
                 t = -t - wp.cross(far, f)
@@ -714,6 +743,21 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int]):
             for k in range(3):
                 b.right[i, k] -= f[k]
                 b.right[i, 3 + k] -= t[k]
+        if b.group.shape[0] > 0 and b.group[i] != i:  # goes with its object
+            for k in range(6):
+                b.right[i, k] = wp.float64(0.0)
+        if hard and not held and b.carries.shape[0] > 0 and b.carries[i] != 0:
+            left = wp.length(wp.vec3d(b.right[i, 0], b.right[i, 1], b.right[i, 2]))
+            left += wp.length(wp.vec3d(b.right[i, 3], b.right[i, 4], b.right[i, 5])) / wp.sqrt(wp.float64(0.5) * wp.trace(b.inertia[i]) / b.mass[i])
+            wp.atomic_max(b.worst, 0, float(left))
+        if hard and not held and tolerance > 0.0:
+            # As for a point (guard.py), a torque as the force at its radius of gyration, but HARD of the tolerance:
+            # what is left pushes the whole body the same way in every step, and an iteration more is all it takes.
+            force = wp.length(wp.vec3d(b.right[i, 0], b.right[i, 1], b.right[i, 2]))
+            torque = wp.length(wp.vec3d(b.right[i, 3], b.right[i, 4], b.right[i, 5]))
+            gyration = wp.sqrt(wp.float64(0.5) * wp.trace(b.inertia[i]) / b.mass[i])
+            if force + torque / gyration > wp.float64(tolerance * HARD * 9.81) * b.mass[i]:
+                orders[3] = 0
         # Cholesky, h = u^T u, in the upper triangle.
         slot = 0
         for k in range(6):
@@ -732,9 +776,9 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int]):
                 b.factor[i, slot] = s / p
                 slot += 1
     if b.alone.shape[0] > 0 and b.alone.shape[0] < count:
-        _together(i, count, b.alone.shape[0], 1, orders[1], b.factor, b.right, b.sums, b.touch, b.c_at, b.mass,
+        _together(i, count, b.alone.shape[0], 1, orders[1], b.factor, b.right, b.sums, b.unit, b.touch, b.c_at, b.mass,
                   wp.float64(1.0) / (dt * dt), b.alone)
-    done = _together(i, count, count, 0, orders[1], b.factor, b.right, b.sums, b.touch, b.c_at, b.mass,
+    done = _together(i, count, count, 0, orders[1], b.factor, b.right, b.sums, b.unit, b.touch, b.c_at, b.mass,
               wp.float64(1.0) / (dt * dt), b.step)
     if b.part.shape[0] > 0:
         longest_way = float(0.0)
@@ -770,7 +814,7 @@ def _allow(b: Bodies, reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
     """The smallest share of its way that any point of a body may go: past no other surface, and not beyond the
     distance for which the contact pairs are known."""
     k = wp.tid()
-    i = b.first[0] + k
+    i = b.index[k]
     share = fractions[i]
     d = displacement[i]
     offset = current[i] - reference[i]
@@ -801,9 +845,9 @@ def _rest_of_way(b: Bodies):
 
 
 @wp.kernel
-def _finish(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int], limit: int):
+def _finish(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int]):
     if flag.shape[0] != 0:
-        if flag[0] == 0 or status[0] != limit or status[1] != 0:
+        if flag[0] == 0 or status[0] != status[2] or status[1] != 0:
             return
     i = wp.tid()
     c, q = centre_now(b, i), turn_now(b, i)
@@ -816,11 +860,26 @@ def _finish(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int
     b.q[i] = q
 
 
-class RigidBodies:
-    """The bodies whose points are the model's last ones but for spare room. local: those points about their
-    body's centre. owner: the body of each. Call fit() for every mesh."""
+def units(force, stiffness, reach):
+    """Into how many units a newton and a N/m are divided in sums of at most this force and this stiffness, from what
+    is no further than reach from the centre. Tensors with one number for each body."""
+    def fit(most, finest):
+        return torch.ldexp(torch.ones_like(most), (60 - torch.log2(most).ceil()).clamp(max=finest).int())
 
-    def __init__(self, owner, local, mass, inertia, centre, velocity, spin, config, device):
+    reach = reach.double().clamp_min(1.0)  # a torque is a force times that
+    return torch.stack((fit(force.double() * reach, FINEST[0]), fit(stiffness.double() * reach**2, FINEST[1])), 1).float()
+
+
+class RigidBodies:
+    """Bodies whose surfaces are points of the model. local: those points about their body's centre, one body's after
+    the other's. owner: the body of each. Call fit() for every mesh.
+
+    Cells of the model may have corners among these points: they hang on the body (hung.py). What such a corner
+    carries of the cells' mass belongs to the body's, and the model gives the point none.
+
+    stops: the mass that each body's contacts with hard things have to stop, its own if nothing is said."""
+
+    def __init__(self, owner, local, mass, inertia, centre, velocity, spin, config, device, stops=None):
         wp.init()
         n = len(mass)
         if n > MOST:
@@ -834,8 +893,15 @@ class RigidBodies:
         ahead = zeros(n, 4)
         ahead[:, 3] = 1.0
         # A single point stops it within the contact distance r: m v^2 / 2 = k r^2 / 3.
-        stiffness = 1.5 * STOPS**2 / config.body_contact_radius**2 * double(mass)
-        t = dict(first=zeros(1, dtype=torch.int32), lead=lead, local=double(local), r_to=zeros(n, 3, 3), c_to=double(centre),
+        stiffness = 1.5 * STOPS**2 / config.body_contact_radius**2 * double(mass if stops is None else stops)
+        local = double(local)
+        reach = zeros(n).scatter_reduce_(0, self.owners.long(), local.norm(dim=1), "amax")
+        # A contact pressed together to nothing: its force k r, its stiffness 2 k, and that of friction at rest (grip).
+        hardest = stiffness.clamp_min(max(config.body_contact_stiffness, config.cloth_contact_stiffness))
+        radius = max(config.body_contact_radius, config.cloth_contact_radius)
+        slides = 2 * MOST_FRICTION * radius / (config.friction_eps * config.dt)
+        unit = units(CONTACTS * radius * (1 + MOST_FRICTION) * hardest, CONTACTS * max(2.0, slides) * hardest, reach)
+        t = dict(index=zeros(len(owner), dtype=torch.int32), unit=unit, full=zeros(n, dtype=torch.int32), lead=lead, local=local, r_to=zeros(n, 3, 3), c_to=double(centre),
                  mass=double(mass), stiffness=stiffness.float(), inertia=double(inertia), v=double(velocity),
                  spin=double(spin), before=double(velocity), held=zeros(n, dtype=torch.int32), spin_held=zeros(n, 3), step=zeros(n, 6), share=zeros(n, dtype=torch.float32),
                  sums=zeros(n * n, 27, dtype=torch.int64), c_at=double(centre),
@@ -844,7 +910,7 @@ class RigidBodies:
         t.update({k: ahead.clone() for k in ("q", "q_free", "q_from", "q_best", "q_held")})
         self.t, self.struct, self.device = t, Bodies(), t["c"].device
         kinds = dict(dict.fromkeys(("local", "v", "spin", "before", "c", "c_free", "c_from", "c_at", "c_to", "c_best", "c_held", "spin_held"), wp.vec3d),
-                     **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d)
+                     **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d, unit=wp.vec2)
         for k, a in t.items():
             setattr(self.struct, k, from_torch(a, dtype=kinds.get(k)))
         self.none = torch.zeros(0, dtype=torch.int32, device=device)
@@ -852,22 +918,38 @@ class RigidBodies:
         self.struct.inert = self.struct.net = from_torch(torch.zeros((0, 21), dtype=torch.int64, device=device))
         self.struct.own = from_torch(torch.zeros((0, 3), device=device), dtype=wp.vec3)
         self.struct.alone = from_torch(torch.zeros((0, 6), dtype=torch.float64, device=device))
+        self.struct.group = self.struct.carries = from_torch(self.none)
+        self.struct.worst = self.struct.point
         self.struct.reach = self.struct.most = self.struct.part = from_torch(torch.zeros(0, device=device))
         self.no_vectors = torch.zeros((0, 3), device=device)
+        self.hung = None  # cells with corners among the points
         self.no_planes = torch.zeros((0, 0, 3), device=device)
 
     KEPT = ("c", "q", "v", "spin", "before", "c_free", "q_free", "c_from", "q_from", "step", "share", "c_at", "c_to", "r_to",
             "c_best", "q_best", "held", "c_held", "q_held", "spin_held")
 
-    def fit(self, vertices, first):
-        """For a mesh with so many vertices, spare ones included, in which the bodies' points start at `first`.
+    def fit(self, vertices, index, tets=None):
+        """For a mesh with so many vertices, spare ones included, in which the bodies' points have these numbers, or
+        start at `index` if it is one. tets: its cells, if some may hang on a body.
         In the same solver the number stays the same, and with it the arrays that its graph knows."""
+        if isinstance(index, int):
+            index = torch.arange(index, index + self.points, device=self.device)
         if "owner" not in self.t or len(self.t["owner"]) != vertices:
             self.t["owner"] = torch.empty(vertices, dtype=torch.int32, device=self.device)
             self.struct.owner = from_torch(self.t["owner"])
         self.t["owner"].fill_(-1)
-        self.t["owner"][first:first + self.points].copy_(self.owners)
-        self.t["first"].fill_(first)
+        self.t["owner"][index] = self.owners
+        self.t["index"].copy_(index)
+        if self.hung is not None:
+            self.hung.fit(self.t["owner"], tets)
+        elif tets is not None:
+            from .hung import Hung
+
+            self.hung = Hung.of(self.t["owner"], tets, self.count)
+            if self.hung is not None:
+                self.struct.carries, self.struct.worst = self.hung.carries_wp, self.hung.worst_wp
+        if self.hung is not None:
+            self.hung.mark(self.t["owner"], tets)
 
     def save(self):
         return {k: self.t[k].clone() for k in self.KEPT}
@@ -896,6 +978,8 @@ class RigidBodies:
         import math
 
         self.launch(_begin, self.count, [self.struct, config.dt, math.exp(-config.damping_rate * config.dt), config.gravity])
+        if self.hung is not None:
+            self.hung.begin(self.launch)
         for out in targets:
             self.place(out)
 
@@ -922,7 +1006,11 @@ class RigidBodies:
             solver.config.edge_eps, from_torch(self.none if pair_counts is None else pair_counts), energy._drift_stats_wp,
             from_torch(pairs.bucket_ends if buckets else self.none), float(pairs.bucket_radius) if buckets else 0.0,
             stride])
-        self.launch(_newton, MOST, [self.struct, config.dt, solver.guard.orders_wp], block_dim=MOST)
+        if self.hung is not None:
+            self.hung.hold(self.launch, self.struct, solver, x)
+        self.launch(_newton, MOST, [self.struct, config.dt, solver.guard.orders_wp, solver.guard.tolerance], block_dim=MOST)
+        if self.hung is not None:
+            self.hung.tell(self.launch, solver.guard)
         self.place(proposal, x if relative else None)
 
     def follow(self, dat, reference, current, positions):
@@ -932,7 +1020,7 @@ class RigidBodies:
                                           dat._fractions_wp, dat.radius])
         self.place(positions)
 
-    def finish(self, dt, status=None, flag=None, limit=0):
+    def finish(self, dt, status=None, flag=None):
         none = from_torch(self.none)
         self.launch(_finish, self.count, [self.struct, dt, none if status is None else status,
-                                          none if flag is None else flag, limit])
+                                          none if flag is None else flag])
