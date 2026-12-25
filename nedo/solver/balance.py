@@ -19,6 +19,9 @@ left it. LAST iterations without the network end the time step, for what is then
 the step is shortened by the smallest share that the limiter gives to any point: were only the points at the
 contact held back, the rest of a soft object would be pushed onto them.
 
+What the limiter holds back of the last of these steps is missing in the places, but still counts for the speeds: what comes
+fast waits in front of a sheet until that gives way, and keeps its momentum meanwhile (_keep_speed).
+
 Every other time step, and a scene that can have no such contact, is the same to the bit as without this file. Only
 the recorded graph (graph.py) has whole objects, which is what the engine runs on a GPU.
 """
@@ -31,7 +34,8 @@ from scipy.sparse.csgraph import connected_components
 from ..warp_utils import from_torch, warp_stream
 from . import joined
 from .flight import pieces
-from .rigid import LANES, MOST, Bodies, _collect, _newton, centre_now, resistance, turn_now, units, whole
+from .rigid import (LANES, MANY, MOST, Bodies, Inert, _collect, _collect_many, _newton, add_inert, centre_now, left_inverse, resistance, turn_now, turned, units,
+                    warps, way, whole)
 
 wp.set_module_options({"enable_backward": False})
 
@@ -105,18 +109,19 @@ def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.a
         seen[0] = -1.0
 
 
-@wp.kernel
+@wp.kernel(grid_stride=False)
 def _weigh(b: Bodies, near: wp.array[int], x: wp.array[wp.vec3]):
     """How the inertia of each soft object resists a move and a turn. Once in a time step will do: it only finds the
     way to go."""
-    i = wp.tid()
-    if near[0] == 0 or b.point[i] <= 0.0:
+    if near[0] == 0:
         return
-    k = b.owner[i]
-    part = resistance(wp.vec3(wp.vec3d(x[i]) - b.c_at[k]), wp.vec3(0.0, 1.0, 0.0), b.point[i], b.point[i])
-    for j in range(21):
-        if part[6 + j] != 0.0:
-            wp.atomic_add(b.inert, k, j, whole(part[6 + j], b.unit[k][1]))
+    i, k, out = wp.tid(), int(-1), Inert()
+    if i < x.shape[0] and b.point[wp.min(i, x.shape[0] - 1)] > 0.0:
+        k = b.owner[i]
+        part = resistance(wp.vec3(wp.vec3d(x[i]) - b.c_at[k]), wp.vec3(0.0, 1.0, 0.0), b.point[i], b.point[i])
+        for j in range(21):
+            out[j] = whole(part[6 + j], b.unit[k][1])
+    add_inert(k, out, b.inert)
 
 
 @wp.kernel
@@ -191,6 +196,133 @@ def _centres_after(b: Bodies, rigid: int):
     i = wp.tid()
     if i < rigid:
         b.c_at[i] = centre_now(b, i)
+
+
+@wp.func
+def ends(status: wp.array[int], finish: wp.array[int]):
+    """Whether this replay ends the time step, as in graph.py."""
+    return finish[0] != 0 and status[0] == status[2] and status[1] == 0
+
+
+@wp.func
+def spin_of(b: Bodies, k: int, q: wp.quatd, dt: wp.float64):
+    """The angular momentum that a body gains on its way from where it would turn freely to q (rigid.py, _finish)."""
+    t, r = way(q, b.q_free[k]), wp.quat_to_matrix(b.q_free[k])
+    return wp.transpose(left_inverse(t)) * (r * (b.inertia[k] * (wp.transpose(r) * t))) / dt
+
+
+@wp.kernel
+def _is_held(due: wp.array[int], share: wp.array[float], status: wp.array[int], finish: wp.array[int], held: wp.array[int]):
+    held[0] = wp.int32(due[0] != 0 and share[0] < 1.0 and ends(status, finish))
+
+
+@wp.func
+def link(links: wp.array2d[int], came: wp.array[float], one: int, other: int, v_one: wp.vec3, v_other: wp.vec3):
+    if one >= 0 and other >= 0 and one != other:
+        wp.atomic_or(links, one, other // 32, wp.int32(1) << (other % 32))
+        wp.atomic_or(links, other, one // 32, wp.int32(1) << (one % 32))
+    elif one >= 0 and other < 0:
+        wp.atomic_max(came, one, wp.length(v_other))
+    elif other >= 0 and one < 0:
+        wp.atomic_max(came, other, wp.length(v_one))
+
+
+@wp.kernel
+def _links(objects: wp.array[wp.int32], x: wp.array[wp.vec3], before: wp.array[wp.vec3],
+           points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], radius: float, dt: float,
+           faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32], vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+           edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32], pair_counts: wp.array[int], stride: int,
+           links: wp.array2d[int], came: wp.array[float]):
+    """Which objects are in contact, as far as the contact pairs tell, and how fast each of them, or an obstacle that it
+    touches, was at the start of the time step."""
+    tid = wp.tid()
+    if tid < objects.shape[0] and objects[tid] >= 0:
+        fastest = wp.length(before[tid])
+        for shape in range(points.shape[1]):
+            if wp.dot(x[tid] - points[tid, shape], normals[tid, shape]) < 2.0 * radius:
+                fastest = wp.max(fastest, wp.length(shift[tid, shape]) / dt)
+        wp.atomic_max(came, objects[tid], fastest)
+    for pair in range(tid, int(pair_counts[0]), stride):
+        a, b = vertices[pair], faces[face_ids[pair], 0]
+        link(links, came, objects[a], objects[b], before[a], before[b])
+    for pair in range(tid, int(pair_counts[1]), stride):
+        c, d = edges[edge_a[pair], 0], edges[edge_b[pair], 0]
+        link(links, came, objects[c], objects[d], before[c], before[d])
+
+
+@wp.kernel
+def _groups(links: wp.array2d[int], line: wp.array[int], together: wp.array[int], came: wp.array[float], kept: wp.array[float]):
+    """What is linked, also through others, is one group, called by its first object. One thread does it all."""
+    count = together.shape[0]
+    for i in range(count):
+        together[i] = -1
+        kept[i] = 1.0
+    for i in range(count):
+        if together[i] >= 0:
+            continue
+        together[i] = i
+        line[0] = i
+        done, known = int(0), int(1)
+        while done < known:
+            a = line[done]
+            done += 1
+            came[i] = wp.max(came[i], came[a])
+            for w in range(links.shape[1]):
+                bits = links[a, w]
+                if bits == 0:
+                    continue
+                for s in range(32):
+                    o = 32 * w + s
+                    if (bits >> s) & 1 != 0 and together[o] < 0:
+                        together[o] = i
+                        line[known] = o
+                        known += 1
+
+
+@wp.kernel
+def _may_keep(objects: wp.array[wp.int32], together: wp.array[int], came: wp.array[float], move: wp.array[wp.vec3],
+              share: wp.array[float], velocity: wp.array[wp.vec3], dt: float, kept: wp.array[float]):
+    """How much of the speed that is held back may stay, for each group of things in contact: what makes no point faster
+    than it is, or than the fastest thing that came into the group, but for one step of gravity. A crumb between two
+    others can be asked to go centimetres in one step. That is no speed that waits, and a part of it that just fits would
+    still be a kick, in every step anew. So what asks for more energy than came counts by as much less."""
+    i = wp.tid()
+    if objects[i] < 0:
+        return
+    k = together[objects[i]]
+    v, more = velocity[i], (1.0 - share[0]) / dt * move[i]
+    most = wp.max(came[k], wp.length(v)) + 9.81 * dt
+    if wp.length(v + more) <= most:
+        return
+    a, h, room = wp.dot(more, more), wp.dot(v, more), wp.max(most * most - wp.dot(v, v), 0.0)
+    root = wp.sqrt(h * h + a * room)
+    part = (root - h) / a
+    if h > 0.0:
+        part = room / (root + h)
+    part = wp.min(part, most * most / wp.length_sq(v + more))
+    if not (part >= 0.0):
+        part = 0.0  # a step that is no number
+    wp.atomic_min(kept, k, wp.min(part, 1.0))
+
+
+@wp.kernel
+def _keep_speed(b: Bodies, rigid: int, objects: wp.array[wp.int32], rows: wp.array[wp.int32], together: wp.array[int],
+                move: wp.array[wp.vec3], share: wp.array[float], velocity: wp.array[wp.vec3], dt: float, kept: wp.array[float]):
+    """What the limiter held back of the last step is missing in the place, but not in the speed. The same part of it for
+    all that touch, so that none gains from another what that one does not lose. Where the bound cuts, the rest of what was
+    held back is lost."""
+    i = wp.tid()
+    if i < velocity.shape[0] and objects[i] >= 0:
+        left = kept[together[objects[i]]] * (1.0 - share[0])
+        if left > 0.0:
+            velocity[i] = velocity[i] + left / dt * move[i]
+    if i < rigid:
+        rest = kept[together[rows[i]]] * (1.0 - share[0])
+        if rest > 0.0:
+            step = wp.float64(dt)
+            b.v[i] = b.v[i] + wp.float64(rest) / step * wp.vec3d(b.step[i, 0], b.step[i, 1], b.step[i, 2])
+            goal = turned(wp.float64(share[0] + rest) * wp.vec3d(b.step[i, 3], b.step[i, 4], b.step[i, 5]), b.q_from[i])
+            b.spin[i] = b.spin[i] + spin_of(b, i, goal, step) - spin_of(b, i, turn_now(b, i), step)
 
 
 @wp.func
@@ -296,10 +428,17 @@ class Balance:
         self.net = torch.zeros((count * LANES, 8), dtype=torch.int64, device=device)
         self.struct.inert, self.struct.net = from_torch(self.inert), from_torch(self.net)
         self.seen = torch.full((1,), -1.0, device=device)
+        ints = lambda *n: torch.zeros(n, dtype=torch.int32, device=device)
+        # For _keep_speed: whether it is asked for, which objects touch, in which group each is, and for each group how
+        # fast its things came and how much of the speed they may keep.
+        self.held, self.links, self.together, self.line = ints(1), ints(count, (count + 31) // 32), ints(count), ints(count)
+        self.came, self.kept, self.itself = torch.zeros(count, device=device), torch.ones(count, device=device), torch.arange(count, dtype=torch.int32, device=device)
         beside = self.struct_beside
         beside.inert, beside.net = self.struct.inert, self.struct.net
         beside.alone, beside.reach, beside.most, beside.part = map(from_torch, (self.alone, self.reach, self.most, self.part))
         self.lead = torch.full((count,), -1, dtype=torch.int32, device=device)  # of each soft object the point nearest its middle
+        # Two kernels with the same bits: one is faster where many pairs touch, as they can in a large scene.
+        self.many = points >= MANY and torch.device(device).type == "cuda"
         self.move, self.share = torch.zeros((points, 3), device=device), torch.ones(1, device=device)
         self.asked = torch.zeros((points, 3), device=device)  # where the network and this want the points of soft objects
         self.no_orders = torch.zeros(4, dtype=torch.int32, device=device)
@@ -396,7 +535,7 @@ class Balance:
             pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)), stride, seen])
         self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, config.dt, near, running, beside])
         self.inert.zero_()
-        self.launch(_weigh, self.points, [self.struct, near, vec(x)])
+        self.launch(_weigh, warps(self.points), [self.struct, near, vec(x)])
 
     def planes(self, planes):
         return [self.no_planes] * 3 if planes is None else [planes.collision_points, planes.collision_displacement, planes.collision_normals]
@@ -407,9 +546,9 @@ class Balance:
         energy, config, material = solver.base_energy, solver.model.config, solver.model.material
         body = self.planes(planes)
         most = max(len(pairs.vertex_ids), len(pairs.edge_a), self.points)
-        stride = max(min(most, THREADS), self.points)
+        stride = warps(max(min(most, THREADS), self.points))
         friction = material.friction if material.cloth_friction is None else material.cloth_friction
-        self.launch(_collect, stride, [
+        self.launch(_collect_many if self.many else _collect, stride, [
             struct, vec(x), vec(start), vec(gradient), *map(vec, body), config.body_contact_radius,
             config.body_contact_stiffness, energy.static[1], energy.static[6], from_torch(pairs.vertex_ids),
             from_torch(pairs.face_ids), from_torch(pairs.edge_a), from_torch(pairs.edge_b), config.cloth_contact_radius,
@@ -420,7 +559,7 @@ class Balance:
         if together:
             joined.gather(self.launch, struct, self.rigid, self.count, config.dt)
         if solver.bodies is not None and solver.bodies.hung is not None:
-            solver.bodies.hung.hold(self.launch, struct, solver, x)
+            solver.bodies.hung.hold(self.launch, struct, solver, x, together)
         self.launch(_newton, MOST, [struct, config.dt, orders, solver.guard.tolerance], block_dim=MOST)
         if together:
             joined.along(self.launch, struct, self.rigid)
@@ -440,6 +579,26 @@ class Balance:
         self.launch(_go, self.points, [self.struct, self.rigid, vec(self.move), from_torch(self.share), vec(x)])
         if self.rigid:
             self.launch(_centres_after, self.rigid, [self.struct, self.rigid])
+
+    def is_held(self, due, status, finish, held):
+        """held becomes 1 if the time step has ended with whole objects and the limiter cut its last step short."""
+        self.launch(_is_held, 1, [due, from_torch(self.share), status, finish, held])
+
+    def keep_speed(self, solver, x, velocity, before, planes, pairs, pair_counts):
+        """After the end of such a time step. Without this a body that arrives fast lost most of its momentum: the limiter
+        stops it in front of a sheet until the sheet gives way, and its speed is the way that it went."""
+        vec, static, config = lambda a: from_torch(a, dtype=wp.vec3), solver.base_energy.static, solver.model.config
+        objects, together, came, kept, v, share, move = *map(from_torch, (self.objects, self.together, self.came, self.kept)), vec(velocity), from_torch(self.share), vec(self.move)
+        self.links.zero_()
+        self.came.zero_()
+        stride = max(min(max(len(pairs.vertex_ids), len(pairs.edge_a), self.points), THREADS), self.points)
+        self.launch(_links, stride, [objects, vec(x), vec(before), *map(vec, self.planes(planes)), config.body_contact_radius, config.dt,
+                                     static[1], static[6], *map(from_torch, (pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)),
+                                     stride, from_torch(self.links), came])
+        self.launch(_groups, 1, [from_torch(self.links), from_torch(self.line), together, came, kept])
+        self.launch(_may_keep, self.points, [objects, together, came, move, share, v, config.dt, kept])
+        rows = from_torch(self.itself if self.group is None else self.group)
+        self.launch(_keep_speed, max(self.points, self.rigid), [self.struct, self.rigid, objects, rows, together, move, share, v, config.dt, kept])
 
     def beside(self, solver, x, start, gradient, planes, pairs, pair_counts, own, proposal, relative):
         """In an iteration of the network, which wants to move the points by `own`: add to the proposal what is then

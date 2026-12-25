@@ -31,9 +31,13 @@ _FULL = wp.constant(2.0 ** 61)  # a sum beyond this is reported
 MOST_FRICTION = 2.0  # coefficient that the units allow for
 FINEST = 40, 16  # powers of 2: into how many units a newton and a N/m are divided at most
 Part = wp.types.vector(length=27, dtype=wp.float32)  # one row of Bodies.sums
-LANES = 32
+Units = wp.types.vector(length=27, dtype=wp.int64)  # the same in whole numbers
+Six = wp.types.vector(length=6, dtype=wp.int64)
+Inert = wp.types.vector(length=21, dtype=wp.int64)
+LANES = 8
 HARD = 0.4  # of the tolerance is what a loose hard body may keep: 0.01 weights at the 0.025 of scenes
 MOST = 128  # bodies: _together works on them in one group of threads
+MANY = 20000  # points of soft and hard objects from which on _collect_many adds up their contacts (balance.py)
 STOPS = 5.0  # m/s: a body that falls on a single point this fast is stopped within the contact distance
 
 
@@ -237,8 +241,21 @@ def units_of(b: Bodies, one: int, other: int):
 
 
 @wp.func
+def led(b: Bodies, k: int):
+    """Whether nobody reads what is added up for this body alone: it goes where it is told (_newton). As a part of a
+    soft object that moves as a whole it counts all the same (joined.py)."""
+    return b.held[k] != 0 and b.group.shape[0] == 0
+
+
+@wp.func
+def unread(b: Bodies, one: int, other: int):
+    """Whether what two surfaces do to each other is all for a led body: the other one belongs to none."""
+    return (one < 0 and other >= 0 and led(b, wp.max(other, 0))) or (other < 0 and one >= 0 and led(b, wp.max(one, 0)))
+
+
+@wp.func
 def add_part(b: Bodies, one: int, other: int, part: Part):
-    # Adding up among threads side by side first, with shuffles, took longer.
+    # For pairs of surfaces: threads side by side mostly have different rows there, and add_together took longer.
     row, per = one * b.mass.shape[0] + other, units_of(b, one, other)
     for k in range(27):
         unit = per[1]
@@ -247,6 +264,116 @@ def add_part(b: Bodies, one: int, other: int, part: Part):
         if part[k] != 0.0:
             wp.atomic_add(b.sums, row, k, whole(part[k], unit))
     b.touch[row] = 1
+
+
+# All 32 threads that run together come here, also those with nothing to add (row -1). Mostly they add to the same row, and
+# then do so as one: hundreds of threads that write to one place wait for each other. All of them have to call it equally
+# often, in a kernel without grid_stride whose size is a multiple of 256 (warps).
+_ADD_TOGETHER = r"""
+#if defined(__CUDA_ARCH__)
+    const unsigned ALL = 0xFFFFFFFFu;
+    const unsigned some = __ballot_sync(ALL, row >= 0);
+    if (some == 0) return;
+    const int common = __shfl_sync(ALL, row, __ffs(some) - 1);
+    if (__all_sync(ALL, row < 0 || row == common) && (some & (some - 1)) != 0) {
+        const bool first = (threadIdx.x & 31) == 0;
+        for (int k = 0; k < COUNT; ++k) {
+            long long v = row >= 0 ? part[k] : 0;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(ALL, v, o);
+            if (first && v != 0) atomicAdd((unsigned long long*)&sums.data[common * sums.shape[1] + k], (unsigned long long)v);
+        }
+        if (first) TOUCHED(common);
+        return;
+    }
+    if (row < 0) return;
+    for (int k = 0; k < COUNT; ++k)
+        if (part[k] != 0) atomicAdd((unsigned long long*)&sums.data[row * sums.shape[1] + k], (unsigned long long)part[k]);
+#else
+    if (row < 0) return;
+    for (int k = 0; k < COUNT; ++k) sums.data[row * sums.shape[1] + k] += part[k];
+#endif
+    TOUCHED(row);
+"""
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    return __nvvm_vote_any_sync(0xffffffff, wanted);
+#else
+    return wanted;
+#endif
+""")
+def any_beside(wanted: wp.bool) -> wp.bool:
+    """Whether one of 32 threads side by side wants it. Where none does, all of them can stop: add_together needs all or
+    none."""
+    ...
+
+
+@wp.func_native(_ADD_TOGETHER.replace("COUNT", "27").replace("TOUCHED(common)", "touch.data[common] = 1").replace("TOUCHED(row)", "touch.data[row] = 1"))
+def add_together(row: wp.int32, part: Units, sums: wp.array2d[wp.int64], touch: wp.array[wp.int32]):
+    """Add to a row of Bodies.sums."""
+    ...
+
+
+@wp.func_native(_ADD_TOGETHER.replace("COUNT", "6").replace("TOUCHED(common)", "").replace("TOUCHED(row)", ""))
+def add_net(row: wp.int32, part: Six, sums: wp.array2d[wp.int64]):
+    """Add to a row of Bodies.net."""
+    ...
+
+
+@wp.func_native(_ADD_TOGETHER.replace("COUNT", "21").replace("TOUCHED(common)", "").replace("TOUCHED(row)", ""))
+def add_inert(row: wp.int32, part: Inert, sums: wp.array2d[wp.int64]):
+    """Add to a row of Bodies.inert."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    const unsigned ALL = 0xFFFFFFFFu;
+    unsigned left = __ballot_sync(ALL, row >= 0);
+    while (left != 0) {
+        const int first = __ffs(left) - 1, common = __shfl_sync(ALL, row, first);
+        const bool mine = row == common;
+        const unsigned group = __ballot_sync(ALL, mine);
+        left &= ~group;
+        long long v[27];
+        #pragma unroll
+        for (int k = 0; k < 27; ++k) v[k] = mine ? part[k] : 0;
+        if ((group & (group - 1)) != 0) {
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                #pragma unroll
+                for (int k = 0; k < 27; ++k) v[k] += __shfl_xor_sync(ALL, v[k], o);
+            }
+        }
+        if ((threadIdx.x & 31) == first) {
+            #pragma unroll
+            for (int k = 0; k < 27; ++k) if (v[k] != 0) atomicAdd((unsigned long long*)&sums.data[common * sums.shape[1] + k], (unsigned long long)v[k]);
+            touch.data[common] = 1;
+        }
+    }
+#else
+    if (row < 0) return;
+    for (int k = 0; k < 27; ++k) sums.data[row * sums.shape[1] + k] += part[k];
+    touch.data[row] = 1;
+#endif
+""")
+def add_by_row(row: wp.int32, part: Units, sums: wp.array2d[wp.int64], touch: wp.array[wp.int32]):
+    """add_together for threads that may have several rows: those of one row add among themselves, row after row."""
+    ...
+
+
+@wp.func
+def in_units(b: Bodies, one: int, other: int, part: Part):
+    per = units_of(b, one, other)
+    out = Units()
+    for k in range(27):
+        unit = per[1]
+        if k < 6:
+            unit = per[0]
+        out[k] = whole(part[k], unit)
+    return out
 
 
 @wp.func
@@ -316,13 +443,13 @@ def network_moves(b: Bodies, i: int):
 
 
 @wp.func
-def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.vec3,
+def contact_part(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.vec3,
             x: wp.array[wp.vec3], current: wp.array[wp.vec3], radius: float, stiffness: float, friction: float,
             epsilon: float):
-    """What a pair of surfaces adds to the bodies it belongs to."""
+    """What a pair of surfaces adds to the bodies it belongs to: the two that name the row, -1 for none, and the numbers."""
     d = wp.length(separation)
     if d >= radius or d <= 0.0:
-        return
+        return -1, -1, Part()
     one, other = int(b.owner[ids[0]]), int(b.owner[ids[3]])
     n = separation / d
     slip = wp.vec3(0.0)
@@ -340,7 +467,7 @@ def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.
     if one < 0 or other < 0:
         about, second = second, about
     if about < 0:  # at the border of a rigid zone a face has points of a body and free ones: this end is free on both sides
-        return
+        return -1, -1, Part()
     if about != one:  # what the other side feels
         n = -n
         slip = -slip
@@ -371,10 +498,81 @@ def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.
             part += push(arm, change)
         elif second >= 0 and b.stiffness[wp.max(second, 0)] == 0.0:
             add_part(b, second, second, push(wp.vec3(wp.vec3d(middle) - b.c_at[second]), -change))
-    add_part(b, about, beside, part)
+    return about, beside, part
 
 
-@wp.kernel(module="unique", module_options={"enable_backward": False})
+@wp.func
+def add_contact(b: Bodies, ids: wp.vec4i, w: wp.vec4, two: bool, separation: wp.vec3,
+                x: wp.array[wp.vec3], current: wp.array[wp.vec3], radius: float, stiffness: float, friction: float,
+                epsilon: float):
+    about, beside, part = contact_part(b, ids, w, two, separation, x, current, radius, stiffness, friction, epsilon)
+    if about >= 0:
+        add_part(b, about, beside, part)
+
+
+@wp.func
+def add_side_by_side(b: Bodies, about: int, beside: int, part: Part):
+    """add_contact for 32 threads side by side, those with nothing to add (about -1) included. All of them have to come here."""
+    if any_beside(about >= 0):
+        row, units = int(-1), Units()
+        if about >= 0:
+            row, units = about * b.mass.shape[0] + beside, in_units(b, about, beside, part)
+        add_by_row(row, units, b.sums, b.touch)
+
+
+@wp.func
+def collect_point(b: Bodies, tid: int, x: wp.array[wp.vec3], current: wp.array[wp.vec3], gradient: wp.array[wp.vec3],
+                  points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], body_radius: float,
+                  body_stiffness: float, friction: float, table: FrictionTable, epsilon: float):
+    """What one of the bodies' points adds. All 32 threads side by side have to come here."""
+    some = tid < b.local.shape[0]
+    row, net = int(-1), Six()
+    if some:
+        k = b.owner[b.index[tid]]
+        some = k < 0 or not led(b, wp.max(k, 0))
+    if some:
+        i = b.index[tid]
+        body = wp.max(b.owner[i], 0)
+        part = Part()
+        soft = b.point.shape[0] > 0 and b.point[tid] > 0.0
+        force = gradient[i]
+        arm = wp.vec3(wp.vec3d(x[i]) - b.c_at[body])
+        k_all = wp.max(body_stiffness, b.stiffness[body])
+        given = body_stiffness  # that the gradient has already
+        if b.stiffness[body] > 0.0:  # a hard body's points have no mass, and there it leaves obstacles out (vertex_gradient)
+            given = 0.0
+        for shape in range(points.shape[1]):
+            n = normals[i, shape]
+            gap = wp.dot(x[i] - points[i, shape], n)
+            _, load = contact_potential(gap, body_radius, k_all)
+            if load > 0.0:
+                mu = friction
+                if table.pairs.shape[0] > 0:
+                    mu = table.pairs[table.ids[i], table.obstacles[shape]]
+                slip = x[i] - current[i] - shift[i, shape]
+                _, more = contact_potential(gap, body_radius, k_all - given)
+                force += slip_force(slip, n, mu * more, epsilon) - more * n
+                along, across = 2.0 * k_all * (body_radius - gap) / body_radius, grip(slip, n, mu * load, epsilon)
+                part += resistance(arm, n, along, across)
+                if b.own.shape[0] > 0:
+                    force += resist(n, along, across, network_moves(b, i))
+        if b.own.shape[0] > 0:
+            force += b.point[tid] * b.own[i]
+        if soft:
+            torque = wp.cross(arm, force)
+            row = body * LANES + (tid // 32) % LANES
+            for k in range(3):
+                net[k] = whole(force[k], b.unit[body][0])
+                net[3 + k] = whole(torque[k], b.unit[body][0])
+        else:
+            part += push(arm, force)
+        if b.owner[i] >= 0 and (not soft or part[6] != 0.0):
+            add_part(b, body, body, part)
+    if tid // 32 * 32 < b.point.shape[0]:
+        add_net(row, net, b.net)
+
+
+@wp.kernel(module="unique", grid_stride=False, module_options={"enable_backward": False})
 def _collect(
     b: Bodies, x: wp.array[wp.vec3], current: wp.array[wp.vec3], gradient: wp.array[wp.vec3],
     points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
@@ -387,40 +585,7 @@ def _collect(
 ):
     """Forces and matrices of all contacts of all bodies."""
     tid = wp.tid()
-    if tid < b.local.shape[0]:
-        i = b.index[tid]
-        body = wp.max(b.owner[i], 0)
-        part = Part()
-        soft = b.point.shape[0] > 0 and b.point[tid] > 0.0
-        force = gradient[i]
-        arm = wp.vec3(wp.vec3d(x[i]) - b.c_at[body])
-        k_all = wp.max(body_stiffness, b.stiffness[body])
-        for shape in range(points.shape[1]):
-            n = normals[i, shape]
-            gap = wp.dot(x[i] - points[i, shape], n)
-            _, load = contact_potential(gap, body_radius, k_all)
-            if load > 0.0:
-                mu = friction
-                if table.pairs.shape[0] > 0:
-                    mu = table.pairs[table.ids[i], table.obstacles[shape]]
-                slip = x[i] - current[i] - shift[i, shape]
-                _, more = contact_potential(gap, body_radius, k_all - body_stiffness)
-                force += slip_force(slip, n, mu * more, epsilon) - more * n
-                along, across = 2.0 * k_all * (body_radius - gap) / body_radius, grip(slip, n, mu * load, epsilon)
-                part += resistance(arm, n, along, across)
-                if b.own.shape[0] > 0:
-                    force += resist(n, along, across, network_moves(b, i))
-        if b.own.shape[0] > 0:
-            force += b.point[tid] * b.own[i]
-        if soft:
-            torque = wp.cross(arm, force)
-            for k in range(3):
-                wp.atomic_add(b.net, body * LANES + tid % LANES, k, whole(force[k], b.unit[body][0]))
-                wp.atomic_add(b.net, body * LANES + tid % LANES, 3 + k, whole(torque[k], b.unit[body][0]))
-        else:
-            part += push(arm, force)
-        if b.owner[i] >= 0 and (not soft or part[6] != 0.0):
-            add_part(b, body, body, part)
+    collect_point(b, tid, x, current, gradient, points, shift, normals, body_radius, body_stiffness, friction, table, epsilon)
     count = vertices.shape[0]
     if pair_counts.shape[0] > 0:
         count = int(pair_counts[0])
@@ -428,7 +593,7 @@ def _collect(
     for pair in range(tid, count, stride):
         face = int(face_ids[pair])
         ids = wp.vec4i(int(vertices[pair]), faces[face, 0], faces[face, 1], faces[face, 2])
-        if b.owner[ids[0]] == b.owner[ids[1]]:  # also what belongs to no body
+        if b.owner[ids[0]] == b.owner[ids[1]] or unread(b, b.owner[ids[0]], b.owner[ids[3]]):  # also what belongs to no body
             continue
         hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
         if hit:
@@ -441,12 +606,66 @@ def _collect(
     for pair in range(tid, count, stride):
         e, f = int(edge_a[pair]), int(edge_b[pair])
         ids = wp.vec4i(edges[e, 0], edges[e, 1], edges[f, 0], edges[f, 1])
-        if b.owner[ids[0]] == b.owner[ids[2]]:
+        if b.owner[ids[0]] == b.owner[ids[2]] or unread(b, b.owner[ids[0]], b.owner[ids[3]]):
             continue
         hit, separation, st = _ee_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
         if hit:
             add_contact(b, ids, wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1]), True, separation, x, current,
                         radius, stiffness, pair_friction(friction, table, ids), epsilon)
+
+
+@wp.func
+def warp_end(count: int):
+    """count rounded up to whole groups of 32 threads."""
+    return (count + 31) // 32 * 32
+
+
+@wp.kernel(module="unique", grid_stride=False, module_options={"enable_backward": False})
+def _collect_many(
+    b: Bodies, x: wp.array[wp.vec3], current: wp.array[wp.vec3], gradient: wp.array[wp.vec3],
+    points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
+    body_radius: float, body_stiffness: float,
+    faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    radius: float, stiffness: float, friction: float, table: FrictionTable, epsilon: float, edge_epsilon: float,
+    pair_counts: wp.array[int], drift: wp.array[wp.int32], bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int,
+):
+    """_collect for large scenes, to the same bits. There thousands of pairs touch at once and nearly all add to a few rows, so
+    the 32 threads side by side add among themselves first, as for the points."""
+    tid = wp.tid()
+    collect_point(b, tid, x, current, gradient, points, shift, normals, body_radius, body_stiffness, friction, table, epsilon)
+    count = vertices.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[0])
+    count = _contact_bucket_limit(drift, bucket_ends, bucket_radius, radius, 0, count)
+    # Up to a multiple of 32, so that the threads side by side all go round equally often.
+    for pair in range(tid, warp_end(count), stride):
+        about, beside, part = int(-1), int(-1), Part()
+        if pair < count:
+            face = int(face_ids[pair])
+            ids = wp.vec4i(int(vertices[pair]), faces[face, 0], faces[face, 1], faces[face, 2])
+            if b.owner[ids[0]] != b.owner[ids[1]] and not unread(b, b.owner[ids[0]], b.owner[ids[3]]):
+                hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
+                if hit:
+                    about, beside, part = contact_part(b, ids, wp.vec4(1.0, -bary[0], -bary[1], -bary[2]), False, separation, x, current,
+                                                       radius, stiffness, pair_friction(friction, table, ids), epsilon)
+        add_side_by_side(b, about, beside, part)
+    count = edge_a.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[1])
+    count = _contact_bucket_limit(drift, bucket_ends, bucket_radius, radius, 1, count)
+    for pair in range(tid, warp_end(count), stride):
+        about, beside, part = int(-1), int(-1), Part()
+        if pair < count:
+            e, f = int(edge_a[pair]), int(edge_b[pair])
+            ids = wp.vec4i(edges[e, 0], edges[e, 1], edges[f, 0], edges[f, 1])
+            if b.owner[ids[0]] != b.owner[ids[2]] and not unread(b, b.owner[ids[0]], b.owner[ids[3]]):
+                hit, separation, st = _ee_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+                if hit:
+                    about, beside, part = contact_part(b, ids, wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1]), True, separation, x,
+                                                       current, radius, stiffness, pair_friction(friction, table, ids), epsilon)
+        add_side_by_side(b, about, beside, part)
 
 
 _SOLVE = r"""
@@ -860,6 +1079,11 @@ def _finish(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int
     b.q[i] = q
 
 
+def warps(count):
+    """Threads for so many, in whole groups of 256: add_together needs all of each."""
+    return (count + 255) // 256 * 256
+
+
 def units(force, stiffness, reach):
     """Into how many units a newton and a N/m are divided in sums of at most this force and this stiffness, from what
     is no further than reach from the centre. Tensors with one number for each body."""
@@ -995,7 +1219,7 @@ class RigidBodies:
                                                             planes.collision_normals]
         vec = lambda a: from_torch(a, dtype=wp.vec3)
         cap = max(len(pairs.vertex_ids), len(pairs.edge_a), self.points)
-        stride = min(cap, 84 * 4 * 256) if self.device.type == "cuda" else cap
+        stride = max(min(warps(cap), 84 * 4 * 64), warps(self.points)) if self.device.type == "cuda" else cap
         buckets = pairs.bucket_ends is not None and pairs.bucket_radius > 0
         friction = material.friction if material.cloth_friction is None else material.cloth_friction
         self.launch(_collect, stride, [

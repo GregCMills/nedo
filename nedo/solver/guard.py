@@ -52,6 +52,7 @@ _DOWN = 3  # straight steps turned down (linear.py)
 _HARD = 4  # time steps that got more iterations for a hard landing (linear.py)
 _OUT = 5  # time steps without one, as those before were turned down
 _PUSHED = 6  # time steps that got more iterations as a rigid body was pushed
+SECOND = 7  # time steps with a second solve (linear.py), and after it how many of those solves were turned down
 
 
 @wp.kernel
@@ -138,6 +139,12 @@ def left_out():
     return sum(int(counts[_OUT]) for counts in _counts.values())
 
 
+def second_solves():
+    """(time steps with a second solve, how many of those solves were turned down), since the program started (linear.py)."""
+    totals = [counts[SECOND:SECOND + 2].tolist() for counts in _counts.values()]
+    return tuple(map(sum, zip(*totals))) if totals else (0, 0)
+
+
 def spent():
     """Iterations of recorded solvers since the program started. It waits for the GPU."""
     return sum(int(counts[_SPENT]) for counts in _counts.values())
@@ -158,7 +165,7 @@ class Guard:
         self.orders = torch.zeros(4, dtype=torch.int32, device=device)
         self.best_wp, self.orders_wp = from_torch(self.best, dtype=wp.vec3), from_torch(self.orders)
         if device not in _counts:
-            _counts[device] = torch.zeros(7, dtype=torch.int32, device=device)
+            _counts[device] = torch.zeros(SECOND + 2, dtype=torch.int32, device=device)
         self.counts = _counts[device]
         self.light = model.rest.new_zeros(len(model.rest))  # one over the weight of each free point
         self.refit(model)

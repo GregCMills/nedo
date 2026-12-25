@@ -35,6 +35,11 @@ class Model:
     # TetMaterial.lame. [T, 2]
     tet_lame: torch.Tensor | None = None
     tet_material: TetMaterial | None = None
+    # How strongly each cell resists the rate at which it changes shape, Pa s (solver/loss.py). None: nothing does. [T]
+    tet_viscosity: torch.Tensor | None = None
+    # What an energy term around the solver's own adds to each cell's resistance to a change of volume, Pa, for the bodies on
+    # which cells hang (solver/hung.py). None: nothing does. [T]
+    tet_bulk: torch.Tensor | None = None
     face_tet_ids: torch.Tensor | None = None
     graph_edges: torch.Tensor | None = None
     # Friction by material, in place of the material's two values: friction_table[a, b] between

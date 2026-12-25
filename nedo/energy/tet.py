@@ -131,6 +131,10 @@ class TetEnergy:
             self._stiffness = (model.tet_lame * self._volume[:, None]).contiguous()
             self._energy, self._gradient = _cell_energy, _cell_gradient
             self._elastic = [from_torch(self._stiffness, dtype=wp.vec2)]
+            self._held = self._stiffness  # how the cells resist a rigid body that they hang on (solver/hung.py)
+            if model.tet_bulk is not None:
+                self._held = self._stiffness.clone()
+                self._held[:, 1] += model.tet_bulk * self._volume
 
     @torch.no_grad()
     def evaluate(self, candidate, *args, **kwargs):

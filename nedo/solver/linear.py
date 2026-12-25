@@ -9,7 +9,7 @@ contacts and their friction. Ways of giving in more and more (a buckling sheet, 
 so H has no slope that leads uphill. Liquids are not in it, and the points of rigid bodies stay where they are.
 
 An energy term around the solver's own says by its class attribute `in_matrix` what it is: "tissue"
-(engine/physics/tissue_energy.py), "rubber", "ties", "lips" or "stitches". Of each kind there may be any number.
+(engine/physics/tissue_energy.py), "rubber", "firm", "ties", "lips" or "stitches". Of each kind there may be any number.
 A term without the attribute is not in H. If it is stiff, most solves are turned down.
 
 It is solved with SWEEPS Chebyshev iterations, each of which passes on forces by one cell. They need a bound on the
@@ -25,6 +25,8 @@ The step is turned down where the energy would rise by it (_weigh), or where the
 step then goes on from where it was, as without it, and gets the WITHOUT iterations more that the solve stands for. The
 next steps are made without a solve: one, and twice as many each time it is turned down again, up to LONGEST.
 
+With SolverConfig.second_solve some steps get a second solve after 3 iterations: those in which the force left over does much work (look).
+
 Some steps get more iterations than the scene asks for: HARD more in a hard landing (_turn_down), and at least PUSHED in
 all while a rigid body is being pushed (_whether).
 
@@ -35,10 +37,14 @@ import torch
 import warp as wp
 
 from ..energy.contact import contact_potential
+from ..energy.firm import far_enough, six_ways, stretched
 from ..energy.kernels import (FrictionTable, _contact_bucket_limit, _ee_cull_and_closest, _vt_cull_and_closest, face_moduli,
                               pair_friction)
 from ..sums import Forces, Sum, add_force, from_units, sum_by
 from ..warp_utils import from_torch, warp_stream
+from .balance import ROUNDS
+from .flight import pieces
+from .guard import SECOND
 from .rigid import grip, slip_force
 
 wp.set_module_options({"enable_backward": False})
@@ -57,6 +63,8 @@ JOULE = wp.constant(2.0 ** 40)
 _MUCH = wp.constant(8.0)  # J, for one point. A million of them still fit
 _DOWN = wp.constant(3)  # in the guard's counts
 _HARD = wp.constant(4)
+_SECOND = wp.constant(SECOND)
+HEIGHT = 0.002  # m. A second solve where the force left over does more work on an object than lifts it so far
 _OUT = wp.constant(5)
 _PUSHED = wp.constant(6)
 LONGEST = wp.constant(16)  # steps without a solve in a row
@@ -203,6 +211,58 @@ def _rubber(x: wp.array[wp.vec3], faces: wp.array2d[wp.int64], inverse: wp.array
     if weight[f] == 0.0:
         return
     sheet(f, wp.vec3i(int(faces[f, 0]), int(faces[f, 1]), int(faces[f, 2])), x, inverse[f], 1.0, weight[f], 0.0, limit, slots, blocks, extra)
+
+
+@wp.func
+def put_sheet(f: int, ids: wp.vec3i, W: Sheet, slots: wp.array2d[int], blocks: wp.array2d[wp.int64], extra: wp.array2d[wp.int64]):
+    """A triangle's matrix, W W^T: a column for each of the ways in which it can deform. sheet() has these lines of its own: calling
+    this there changed the last digits of runs with cloth."""
+    part = within(wp.ddot(W, W))
+    if part == 0.0:
+        return
+    for i in range(3):
+        for j in range(3):
+            slot = slots[f, 3 * i + j]
+            if slot >= 0:
+                for a_ in range(3):
+                    for c_ in range(3):
+                        if i != j or a_ <= c_:
+                            v = float(0.0)
+                            for k in range(6):
+                                v += W[3 * i + a_, k] * W[3 * j + c_, k]
+                            v *= part
+                            add_block(blocks, slot, 3 * a_ + c_, v)
+                            if i == j:
+                                add_block(extra, ids[i], 3 * a_ + c_, -v)
+
+
+@wp.kernel(module="unique")
+def _firm(x: wp.array[wp.vec3], faces: wp.array[wp.vec3i], inverse: wp.array[wp.mat22], law: wp.array[wp.vec3],
+          slots: wp.array2d[int], blocks: wp.array2d[wp.int64], extra: wp.array2d[wp.int64]):
+    """What a skin resists beyond its own law where it has turned firm (energy/firm.py)."""
+    f = wp.tid()
+    ids, d = faces[f], inverse[f]
+    a, b = x[ids[1]] - x[ids[0]], x[ids[2]] - x[ids[0]]
+    f0, f1 = a * d[0, 0] + b * d[1, 0], a * d[0, 1] + b * d[1, 1]
+    if not far_enough(f0, f1, law[f]):
+        return
+    s = stretched(f0, f1)
+    k = six_ways(s.size, law[f])
+    n = wp.cross(s.first, s.second)
+    b0 = wp.vec3(-d[0, 0] - d[1, 0], d[0, 0], d[1, 0])
+    b1 = wp.vec3(-d[0, 1] - d[1, 1], d[0, 1], d[1, 1])
+    b0, b1 = s.cos * b0 + s.sin * b1, s.cos * b1 - s.sin * b0
+    e0, e1, e2, e3, e4, e5 = wp.sqrt(k[0]), wp.sqrt(k[1]), wp.sqrt(0.5 * k[2]), wp.sqrt(0.5 * k[3]), wp.sqrt(k[4]), wp.sqrt(k[5])
+    W = Sheet()
+    for i in range(3):
+        for c in range(3):
+            W[3 * i + c, 0] = e0 * b0[i] * s.first[c]
+            W[3 * i + c, 1] = e1 * b1[i] * s.second[c]
+            W[3 * i + c, 2] = e2 * (b0[i] * s.second[c] + b1[i] * s.first[c])
+            W[3 * i + c, 3] = e3 * (b0[i] * s.second[c] - b1[i] * s.first[c])
+            W[3 * i + c, 4] = e4 * b0[i] * n[c]
+            W[3 * i + c, 5] = e5 * b1[i] * n[c]
+    put_sheet(f, ids, W, slots, blocks, extra)
 
 
 @wp.func
@@ -718,6 +778,58 @@ def _turn_down(before: wp.array[wp.vec3], candidate: wp.array[wp.vec3], first: w
             pause[1] /= 2
 
 
+# A second solve (SolverConfig.second_solve). Thin cloth that folds bends so much within one time step that the first solve
+# hardly helps. The force left over then does work on it in step after step, and a loose cloth climbs into the air.
+
+
+@wp.kernel
+def _work(before: wp.array[wp.vec3], now: wp.array[wp.vec3], gradient: wp.array[wp.vec3], whole: wp.array[int], work: wp.array[wp.int64]):
+    """What the force left over does along the move of this time step, for each soft object."""
+    i = wp.tid()
+    if whole[i] >= 0:
+        wp.atomic_add(work, whole[i], joules(wp.dot(gradient[i], now[i] - before[i])))
+
+
+@wp.kernel
+def _much(work: wp.array[wp.int64], most: wp.array[wp.int64], again: wp.array[int]):
+    i = wp.tid()
+    if work[i] > most[i] or -work[i] > most[i]:
+        again[0] = 1
+    work[i] = wp.int64(0)
+
+
+@wp.kernel
+def _begin_second(again: wp.array[int], pause: wp.array[int], kept: wp.array[int], status: wp.array[int], limit: int,
+                   counts: wp.array[int]):
+    """What _turn_down says of the second solve is for _after_second only."""
+    if again[0] == 0:
+        return
+    for k in range(3):
+        kept[k] = pause[k]
+    kept[3] = status[limit]
+    kept[4] = counts[_DOWN]
+    kept[5] = counts[_HARD]
+    kept[6] = counts[_PUSHED]
+    pause[0] = 0
+    counts[_SECOND] += 1
+
+
+@wp.kernel
+def _after_second(pause: wp.array[int], kept: wp.array[int], status: wp.array[int], limit: int, usual: int, counts: wp.array[int]):
+    """If it was turned down the step gets more iterations, unless it has them already. The next step's first solve is made
+    or left out as if there had been no second."""
+    status[limit] = kept[3]
+    if pause[0] > 0:
+        counts[_SECOND + 1] += 1
+        if kept[3] <= usual:
+            status[limit] += WITHOUT
+    for k in range(3):
+        pause[k] = kept[k]
+    counts[_DOWN] = kept[4]
+    counts[_HARD] = kept[5]
+    counts[_PUSHED] = kept[6]
+
+
 def room_for(blocks, soft):
     """How many blocks a matrix gets whose mesh is going to change. blocks: of each point now. soft: which have mass.
     The spare points can all become soft ones, with as many as those have, and a third more. Rigid objects stay as they are."""
@@ -767,6 +879,10 @@ class Linear:
         self.shares = [make(*e.shape) if kind == "ties" else None for kind, _, e in elements]
         self.tied = [make(*e.shape, dtype=whole) if kind == "ties" else None for kind, _, e in elements]
         self.pull = [make(len(e)) if kind == "ties" else None for kind, _, e in elements]
+        self.again = None  # a flag for a second solve
+        if solver.config.second_solve:
+            self.again, self.kept = make(1, dtype=whole), make(7, dtype=whole)
+            self.whole, self.work, self.much = make(n, dtype=whole), make(n, dtype=torch.int64), make(n, dtype=torch.int64)
         self.fit(solver)
 
     @staticmethod
@@ -785,7 +901,7 @@ class Linear:
         out = [("cells", none, model.tets)]
         if solver.base_energy.has_cloth_elasticity:
             out += [("faces", none, model.faces), ("hinges", none, model.bending_indices)]
-        out += [("rubber", term, term.faces) for term in self.terms(solver, "rubber")]
+        out += [(kind, term, term.faces) for kind in ("rubber", "firm") for term in self.terms(solver, kind)]
         for term in self.terms(solver, "ties") + self.terms(solver, "stitches"):
             out += [("ties", term, points) for points, *_ in term.ties()]
         return [(kind, term, e.long()) for kind, term, e in out if e is not None and len(e)]
@@ -847,8 +963,18 @@ class Linear:
             if kind == "ties":
                 for to, part in zip((tied, shares, pull), next(ties)):
                     to.copy_(part)
+        if self.again is not None:
+            self._fit_second(model)
         self.pause.zero_()  # as in a new solver
         self.current = True
+
+    def _fit_second(self, model):
+        """Of each point its object, or -1 where it cannot move. Of each object how much work is much."""
+        piece, _ = pieces(model, ROUNDS)
+        mass = model.vertex_mass.reshape(-1).double()
+        free = ~model.pinned.reshape(-1) & (mass > 0)
+        self.whole.copy_(torch.where(free, piece, -1))
+        self.much.zero_().index_add_(0, piece, (torch.where(free, mass, 0.0) * 9.81 * HEIGHT * JOULE).round().long())
 
     def launch(self, kernel, count, inputs):
         if count:
@@ -888,6 +1014,8 @@ class Linear:
                     self.launch(_cells, count, [v(x), b._tets_wp, b._dm_inv_wp, t(own, dtype=wp.vec2), *parts, t(self.over), *into])
             elif kind == "rubber":
                 self.launch(_rubber, count, [v(x), t(term.faces), t(term.inverse, dtype=wp.mat22), t(term.weight), float(term.limit), *into])
+            elif kind == "firm":
+                self.launch(_firm, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into])
             else:
                 self.launch(_ties, count, [t(self.tied[k]), t(self.shares[k]), t(self.pull[k]), *into])
         grown, whose, first = self.grow.total[:len(self.whose)], t(self.whose), 0
@@ -944,3 +1072,18 @@ class Linear:
         self.launch(_turn_down, self.n, [v(self.before), v(x), v(self.first), v(gradient), t(self.slopes), status, limit, wanted, t(self.over), t(self.stale),
                                          t(solver.guard.counts), t(self.pause)])
         return self.stale
+
+    def look(self, solver, before, now, gradient, status, limit):
+        """A flag for whether the step gets a second solve, 3 iterations after the first: if the force that is left over,
+        this gradient, has done much work on any soft object since the step began. That is energy from nowhere. Neither
+        the size of the cells nor how stiff they are is in it. Rigid bodies and pinned points do not count."""
+        v, t = lambda a: from_torch(a, dtype=wp.vec3), from_torch
+        self.again.zero_()
+        self.launch(_work, self.n, [v(before), v(now), v(gradient), t(self.whole), t(self.work)])
+        self.launch(_much, self.n, [t(self.work), t(self.much), t(self.again)])
+        self.launch(_begin_second, 1, [t(self.again), t(self.pause), t(self.kept), status, limit, t(solver.guard.counts)])
+        return t(self.again)
+
+    def after_second(self, solver, status, limit):
+        t = from_torch
+        self.launch(_after_second, 1, [t(self.pause), t(self.kept), status, limit, solver.config.iterations, t(solver.guard.counts)])

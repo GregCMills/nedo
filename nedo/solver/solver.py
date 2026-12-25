@@ -14,6 +14,7 @@ from ..warp_utils import KernelLauncher, warp_stream
 from .balance import ROUNDS, Balance, may_be_stiff
 from .flight import OPENING, Flight, pieces
 from .guard import Guard
+from .loss import Loss
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
 
@@ -118,6 +119,7 @@ class Solver:
 
         if not network.training:
             self.inference_network()
+        self.loss = None if model.tet_viscosity is None else Loss(self, self.config.loss_sweeps)
         if self.config.dat:
             self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
             # Cap learned log_scale to DAT's single-step displacement radius to prevent runaway scale feedback.
@@ -160,6 +162,8 @@ class Solver:
         if self.dat is not None:
             self.dat.load(self.model)
         self.detector.load(model)
+        if self.loss is not None:
+            self.loss.fit(self)
         self.guard.refit(self.model)
         self.most_cut.copy_(MOST_CUT * self.model.has_cloth())
         network = self.inference_network()
@@ -292,6 +296,8 @@ class Solver:
             inertial_out[self.pin_indices] = control.pin_targets
             if target_out is not inertial_out:
                 target_out[self.pin_indices] = control.pin_targets
+        if self.loss is not None:  # before the bodies begin their step: it changes their speeds
+            self.loss.act(self, state.positions, state.velocity, damping, (inertial_out, target_out))
         return inertial_out, target_out
 
     def take_flight(self):
@@ -631,6 +637,7 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
             )
         self.finish(state)
+        graph.keep_speed(state.velocity, state.previous_velocity)
         if can_reside:
             if not materialize:
                 state.collision_snapshot = None

@@ -72,6 +72,12 @@ class SolverConfig:
     # A recorded time step ends early once no force left over is larger than this, in weights of the point it acts on
     # (solver/guard.py). 0: it always takes all iterations.
     tolerance: float = 0.0
+    # Sweeps for the inner friction of solids (solver/loss.py). None: as many as the solver's own mesh asks for. Solvers that
+    # follow each other in one run need the same number, or the mesh that they begin with would change results.
+    loss_sweeps: int | None = None
+    # A second linear solve in the time steps whose first one leaves much, which costs those steps about 40% more
+    # (solver/linear.py, look). Off: the same bits as without this setting.
+    second_solve: bool = False
 
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting"):

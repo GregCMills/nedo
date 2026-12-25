@@ -21,7 +21,7 @@ from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, S
 from ..warp_utils import from_torch, recording, stream_from_torch
 from .balance import EACH, LAST, Balance
 from .flight import OPENING
-from .guard import SOLVED
+from .guard import SECOND, SOLVED
 from .linear import Linear
 
 # Status buffer layout shared between Python and captured Warp kernels.
@@ -103,6 +103,13 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
         if near[0] != 0:  # with whole objects (balance.py), so in the other loop
             beside[0] = running[0]
             running[0] = 0
+
+
+@wp.kernel
+def _go_on(status: wp.array[int], condition: wp.array[int], running: wp.array[int]):
+    """Whether the step goes on, once a second solve may have changed how many iterations it gets."""
+    condition[0] = wp.int32(status[ITER_INDEX] < status[_LIMIT] and status[_REFRESH] == 0)
+    running[0] = condition[0]
 
 
 @wp.kernel
@@ -343,6 +350,17 @@ class IterationGraph:
                 float(self.solver.model.config.dt),
             ],
         )
+        if self.balance is not None:
+            held = from_torch(self.balance.held)
+            self.balance.is_held(self.due_wp, self.status_wp, self.finish_flag_wp, held)
+            wp.capture_if(held, lambda: self.balance.keep_speed(self.solver, state.candidate, state.velocity, state.previous_velocity,
+                                                                self.body, self.pairs, self.pair_counts))
+
+    def keep_speed(self, velocity, before):
+        """The same after a step that the host ends (Solver.finish): the first of a run, one after overwrite(), and one whose
+        contact pairs outgrew their room."""
+        if self.balance is not None and int(self.due[0]) and float(self.balance.share[0]) < 1.0:
+            self.balance.keep_speed(self.solver, self.state.candidate, velocity, before, self.body, self.pairs, self.pair_counts)
 
     def _warmup(self, state, control):
         if self.prepare_in_graph:
@@ -362,7 +380,12 @@ class IterationGraph:
             self.whole_objects()
             self._launch_due()
         if self.linear is not None:
+            counts = self.solver.guard.counts[SECOND:]
+            kept = counts.clone()  # this is no time step
             self.straight()
+            if self.linear.again is not None:
+                self._second_solve(self.gradient())
+            counts.copy_(kept)
         if self.query is not None:
             self.refresh()
         self.finish_flag.zero_()
@@ -438,8 +461,55 @@ class IterationGraph:
 
     def straight(self):
         """The straight step (linear.py) and the first iteration, which needs the gradient that says whether to keep it."""
+        gradient = self._solve()
+        self.iteration(gradient=gradient)
+        if self.balance is not None or self.linear.again is not None:  # else the loop begins with it
+            wp.capture_if(self.wanted_wp, self.refresh)
+        if self.linear.again is not None:
+            self._up_to_five()
+
+    def _up_to_five(self):
+        """Iterations 2 to 5 of a step that may get a second solve (linear.py, look), which comes before the 4th. Whole
+        objects move beside every second one, as in the loops."""
+        if self.balance is not None:
+            self._start()
+        for beside in (True, False):
+            wp.capture_if(self.condition_wp, lambda: self._one(beside))
+        wp.capture_if(self.condition_wp, self._fourth)
+        wp.capture_if(self.condition_wp, self._one)
+
+    def _fourth(self):
+        state, gradient = self.state, self.gradient()
+        again = self.linear.look(self.solver, state.positions, state.candidate, gradient, self.status_wp, _LIMIT)
+        wp.capture_if(again, lambda: self._second_solve(gradient), lambda: self._one(True, gradient))
+
+    def _second_solve(self, gradient):
+        gradient = self._solve(gradient)
+        self.linear.after_second(self.solver, self.status_wp, _LIMIT)
+        self._launch_go_on()
+        if self.balance is not None:
+            self._start()
+        wp.capture_if(self.condition_wp, lambda: self._one(True, gradient))
+
+    def _one(self, beside=False, gradient=None):
+        """One iteration by itself, and new contact pairs if it wants them. beside: with whole objects, if they are near."""
+        if self.balance is None:
+            self.iteration(gradient=gradient)
+            wp.capture_if(self.wanted_wp, self.refresh)
+            return
+        # At most one of the two flags is up, and after the first iteration the second one is not.
+        wp.capture_if(self.beside_wp, lambda: self.iteration(beside, gradient=gradient))
+        wp.capture_if(self.running_wp, lambda: self.iteration(gradient=gradient))
+        wp.capture_if(self.wanted_wp, lambda: [self.refresh(), self._start()])
+
+    def _launch_go_on(self):
+        wp.launch(_go_on, 1, inputs=[self.status_wp, self.condition_wp, self.running_wp])
+
+    def _solve(self, gradient=None):
+        """The linear solve, if it leads downhill. Returns the gradient where the step then is."""
         state, solver = self.state, self.solver
-        move = self.linear.solve(solver, state.candidate, state.positions, self.gradient(), self.body, self.pairs, self.pair_counts,
+        gradient = self.gradient() if gradient is None else gradient
+        move = self.linear.solve(solver, state.candidate, state.positions, gradient, self.body, self.pairs, self.pair_counts,
                                  body_stiffness=self.body_stiffness, cloth_stiffness=self.cloth_stiffness)
         projection = solver.dat.project(self.snapshot, move, state.candidate, pair_counts=self.pair_counts, refresh_out=self.wanted,
                                         relative=True)
@@ -448,9 +518,7 @@ class IterationGraph:
         gradient = self.gradient()
         stale = self.linear.weigh(solver, state.candidate, gradient, self.status_wp, _LIMIT, self.wanted_wp)
         wp.capture_if(wp.from_torch(stale), self.refresh)
-        self.iteration(gradient=gradient)
-        if self.balance is not None:  # else the loop begins with it
-            wp.capture_if(self.wanted_wp, self.refresh)
+        return gradient
 
     def mark_resident(self, state):
         self.resident = (state, state.frame)

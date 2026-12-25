@@ -97,7 +97,8 @@ def _inertia(b: Bodies, dt: wp.float64):
     if k == i:
         return
     if b.held[i] != 0:
-        most = _ROOM / wp.float64(b.unit[k][1])
+        # All led parts of an object add theirs to one row, which has room for a few (rigid.py, _FULL). More share it.
+        most = _ROOM / wp.float64(b.unit[k][1]) / wp.max(wp.float64(1.0), wp.float64(b.mass.shape[0]) / wp.float64(6.0))
         firm = most * wp.identity(3, dtype=wp.float64)
         add_about(b, k, k, wp.vec3d(), wp.float64(1.0), wp.vec3d(), wp.vec3d(), firm, wp.mat33d(), firm)
         return

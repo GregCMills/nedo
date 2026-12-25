@@ -58,7 +58,7 @@ _ARRAYS = dict(
     edges=("edges", None), rest_edge_length=("edges", 1),
     bending_indices=("hinges", None), bending_weight=("hinges", 0),
     tets=("tets", None), tet_dm_inverse=("tets", 0), tet_volume=("tets", 0), tet_stiffness_scale=("tets", 1),
-    tet_lame=("tets", 1),
+    tet_lame=("tets", 1), tet_viscosity=("tets", 0), tet_bulk=("tets", 0),
 )
 # The same for every mesh, or worked out anew for each one.
 _OTHERS = ("vertex_triangle_filter", "edge_edge_filter", "face_tet_ids", "graph_edges", "friction_table",

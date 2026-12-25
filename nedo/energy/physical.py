@@ -107,6 +107,7 @@ class Energy:
         if sm_count == 0:  # the CPU reports 0 SMs, which made the contact gradient launch empty
             self.contact_launch_size = 1 << 30
         self.has_cloth_elasticity = model.tets is None
+        self.has_hung_skin = False  # whether faces that count for elasticity can have corners on rigid bodies (solver/hung_skin.py)
 
         dev = model.rest.device
         self._empty_grad_table = model.rest.new_empty((0, 0, 3))
