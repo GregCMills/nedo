@@ -408,6 +408,8 @@ class Balance:
         for struct in (self.struct, self.struct_beside):
             for k, a in t.items():
                 setattr(struct, k, from_torch(a, dtype=kinds.get(k)))
+            if bodies is not None:
+                struct.rails, struct.tie = bodies.struct.rails, bodies.struct.tie
             struct.own = from_torch(torch.zeros((0, 3), device=device), dtype=wp.vec3)
             struct.alone = from_torch(double(0, 6))
             struct.reach = struct.most = struct.part = from_torch(torch.zeros(0, device=device))

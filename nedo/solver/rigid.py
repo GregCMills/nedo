@@ -38,6 +38,8 @@ LANES = 8
 HARD = 0.4  # of the tolerance is what a loose hard body may keep: 0.01 weights at the 0.025 of scenes
 MOST = 128  # bodies: _together works on them in one group of threads
 MANY = 20000  # points of soft and hard objects from which on _collect_many adds up their contacts (balance.py)
+DRIVE = 100.0  # times its inertia: how strongly a drive that has the strength keeps a body on a rail at its speed
+ACROSS = 1.0e4  # times what it has along its rail: how firmly a body stays on it for what touches it
 STOPS = 5.0  # m/s: a body that falls on a single point this fast is stopped within the contact distance
 
 
@@ -94,6 +96,36 @@ class Bodies:
     touch: wp.array[wp.int32]  # whether there is anything in that row
     factor: wp.array2d[float]
     right: wp.array2d[wp.float64]
+    # Bodies on a rail (RigidBodies.lay): of each body the direction 3, 0 if it has none, where it started 3, a speed
+    # that something of limited strength drives it at, that strength, a push, and how far it may get. Empty if on none.
+    rails: wp.array2d[wp.float64]
+    tie: wp.array[float]  # N/m along the rail, of what an energy term holds it with (engine/physics/parting.py)
+
+
+@wp.func
+def rail(b: Bodies, i: int):
+    """The direction in which body i alone can move, 0 if it is free."""
+    if i >= b.rails.shape[0]:
+        return wp.vec3d()
+    return wp.vec3d(b.rails[i, 0], b.rails[i, 1], b.rails[i, 2])
+
+
+@wp.func
+def travel(b: Bodies, i: int, c: wp.vec3d):
+    return wp.dot(rail(b, i), c - wp.vec3d(b.rails[i, 3], b.rails[i, 4], b.rails[i, 5]))
+
+
+@wp.func
+def along_rail(b: Bodies, i: int, step: wp.array2d[wp.float64]):
+    """Leave of a body's step what goes along its rail, and no further than it may get."""
+    d = rail(b, i)
+    if wp.length_sq(d) == wp.float64(0.0) or b.held[i] != 0:
+        return
+    far = d[0] * step[i, 0] + d[1] * step[i, 1] + d[2] * step[i, 2]
+    far = wp.min(far, wp.max(b.rails[i, 9] - travel(b, i, b.c_from[i]), wp.float64(0.0)))
+    for k in range(3):
+        step[i, k] = far * d[k]
+        step[i, 3 + k] = wp.float64(0.0)
 
 
 @wp.func
@@ -194,6 +226,19 @@ def _begin(b: Bodies, dt: wp.float64, damping: wp.float64, gravity: wp.float64):
     b.v[i] = b.v[i] * damping
     b.spin[i] = b.spin[i] * damping
     fall = gravity * dt * dt
+    d = rail(b, i)
+    if wp.length_sq(d) > wp.float64(0.0):
+        b.v[i] = wp.dot(d, b.v[i]) * d
+        b.spin[i] = wp.vec3d()
+        c = b.c[i] + dt * b.v[i]
+        fall = -d[1] * fall
+        b.c_free[i] = c + fall * d
+        b.q_free[i] = b.q[i]
+        gained = wp.clamp(wp.dot(b.v[i] - b.before[i], d) * dt, wp.min(fall, wp.float64(0.0)), wp.max(fall, wp.float64(0.0)))
+        b.c_from[i] = b.c[i]
+        b.q_from[i] = b.q[i]
+        head_for(b, i, c + gained * d, b.q[i])
+        return
     c = b.c[i] + dt * b.v[i]
     b.c_free[i] = c - wp.vec3d(wp.float64(0.0), fall, wp.float64(0.0))
     q = b.q[i]
@@ -965,6 +1010,34 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
         if b.group.shape[0] > 0 and b.group[i] != i:  # goes with its object
             for k in range(6):
                 b.right[i, k] = wp.float64(0.0)
+        d = rail(b, i)
+        if hard and not held and wp.length_sq(d) > wp.float64(0.0):
+            force = d[0] * b.right[i, 0] + d[1] * b.right[i, 1] + d[2] * b.right[i, 2] + b.rails[i, 8]
+            along = wp.float64(b.tie[i])
+            for r in range(3):
+                for k in range(3):
+                    along += d[r] * d[k] * wp.float64(h[wp.min(r, k), wp.max(r, k)])
+            here = travel(b, i, b.c_from[i])
+            limit = b.rails[i, 7]
+            if limit > wp.float64(0.0):  # what drives it at a speed, as strongly as it can
+                gain = wp.float64(DRIVE) * b.mass[i] * rate
+                drive = gain * (b.rails[i, 6] * dt - (here - travel(b, i, b.c[i])))
+                if wp.abs(drive) < limit:
+                    along += gain
+                force += wp.clamp(drive, -limit, limit)
+            if here >= b.rails[i, 9] and force > wp.float64(0.0):
+                force = wp.float64(0.0)
+            firm = wp.float64(ACROSS) * along
+            for r in range(3):
+                b.right[i, r] = force * d[r]
+                b.right[i, 3 + r] = wp.float64(0.0)
+                for k in range(3):
+                    if k >= r:
+                        h[r, k] = float((along - firm) * d[r] * d[k])
+                        h[3 + r, 3 + k] = 0.0
+                    h[r, 3 + k] = 0.0
+                h[r, r] += float(firm)
+                h[3 + r, 3 + r] = float(wp.float64(ACROSS) * (wp.trace(b.inertia[i]) * rate + along * wp.trace(b.inertia[i]) / b.mass[i]))
         if hard and not held and b.carries.shape[0] > 0 and b.carries[i] != 0:
             left = wp.length(wp.vec3d(b.right[i, 0], b.right[i, 1], b.right[i, 2]))
             left += wp.length(wp.vec3d(b.right[i, 3], b.right[i, 4], b.right[i, 5])) / wp.sqrt(wp.float64(0.5) * wp.trace(b.inertia[i]) / b.mass[i])
@@ -999,6 +1072,14 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
                   wp.float64(1.0) / (dt * dt), b.alone)
     done = _together(i, count, count, 0, orders[1], b.factor, b.right, b.sums, b.unit, b.touch, b.c_at, b.mass,
               wp.float64(1.0) / (dt * dt), b.step)
+    if b.rails.shape[0] > 0:
+        first, last = int(i), int(wp.min(i + 1, b.rails.shape[0]))
+        if done > 0:
+            first, last = 0, b.rails.shape[0]
+        for k in range(first, last):
+            along_rail(b, k, b.step)
+            if k < b.alone.shape[0]:
+                along_rail(b, k, b.alone)
     if b.part.shape[0] > 0:
         longest_way = float(0.0)
         if done > 0:
@@ -1146,6 +1227,7 @@ class RigidBodies:
         self.struct.worst = self.struct.point
         self.struct.reach = self.struct.most = self.struct.part = from_torch(torch.zeros(0, device=device))
         self.no_vectors = torch.zeros((0, 3), device=device)
+        self.struct.rails, self.struct.tie = from_torch(torch.zeros((0, 10), dtype=torch.float64, device=device)), self.struct.point
         self.hung = None  # cells with corners among the points
         self.no_planes = torch.zeros((0, 0, 3), device=device)
 
@@ -1174,6 +1256,13 @@ class RigidBodies:
                 self.struct.carries, self.struct.worst = self.hung.carries_wp, self.hung.worst_wp
         if self.hung is not None:
             self.hung.mark(self.t["owner"], tets)
+
+    def lay(self, rails, tie=None):
+        """Put bodies on rails, before the first step: they then move along one direction only. rails: [bodies, 10] as in
+        Bodies.rails, zeros for a body that is free. tie: the array to read Bodies.tie from, if there is one already."""
+        self.t["rails"] = torch.as_tensor(rails, dtype=torch.float64, device=self.device).clone().contiguous()
+        self.t["tie"] = torch.zeros(self.count, device=self.device) if tie is None else tie
+        self.struct.rails, self.struct.tie = from_torch(self.t["rails"]), from_torch(self.t["tie"])
 
     def save(self):
         return {k: self.t[k].clone() for k in self.KEPT}
