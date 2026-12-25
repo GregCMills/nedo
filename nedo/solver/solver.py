@@ -101,6 +101,8 @@ class Solver:
         self.guard = Guard(model, self.config.tolerance, model.config.gravity)
         # Only cloth needs the limit on the step scale (nn/network.py, tied_scale).
         self.most_cut = (MOST_CUT * model.has_cloth())[None].to(model.rest.dtype)
+        # m/s at which objects are to be taken as moving against each other whatever is near them. Below 0: what is near counts.
+        self.called = torch.full((1,), -1.0, device=model.rest.device) if self.config.whole_on_call else None
         self.flight = None
         self.free = None  # what free_objects found in a mesh just loaded, for the graph
         self._empty_pairs = ContactPairs(

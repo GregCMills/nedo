@@ -589,7 +589,7 @@ def _make_broad_vt_code(side0: int) -> str:
     if (src >= nrows) return;
 
     const float4 pv4 = __ldg(((const float4*)pos4.data) + src);
-    if (pv4.w != 0.0f) return;  // beyond the live vertices
+    if (pv4.w > 0.0f) return;  // beyond the live vertices
     const float px = pv4.x, py = pv4.y, pz = pv4.z;
     const float r_aabb = radius + 1.0e-6f;
     const float r_aabb_sq = r_aabb * r_aabb;
@@ -672,6 +672,7 @@ def _make_broad_vt_code(side0: int) -> str:
                     _CH::in_adj8(v0, adj_p, src) ||
                     _CH::in_adj8(v1, adj_p, src) ||
                     _CH::in_adj8(v2, adj_p, src))) ok = false;
+                else if (pv4.w < 0.0f && __ldg(((const float4*)pos4.data) + v0).w == pv4.w) ok = false;  // of one whole
                 else if (b0 != 0ULL && _CH::is_filtered(src, fm.w, b0, b1, flt_off.data, flt_col.data)) ok = false;
             }}
             unsigned ok_mask = __ballot_sync(0xFFFFFFFFu, ok);
@@ -814,6 +815,7 @@ def _make_broad_ee_code(side0: int) -> str:
                 else if (use_adj8 && (
                     _CH::in_adj8(c0, adj_p, ea) || _CH::in_adj8(c1, adj_p, ea) ||
                     _CH::in_adj8(c0, adj_p, eb) || _CH::in_adj8(c1, adj_p, eb))) ok = false;
+                else if (pa.w < 0.0f && __ldg(p4 + c0).w == pa.w) ok = false;  // of one whole
                 else if (b0 != 0ULL && _CH::is_filtered(src, cm.z, b0, b1, flt_off.data, flt_col.data)) ok = false;
             }}
             unsigned ok_mask = __ballot_sync(0xFFFFFFFFu, ok);
@@ -1604,6 +1606,14 @@ def _k_reset_pack(x: wp.array[wp.vec3], pos4: wp.array[wp.vec4], counts_both: wp
     _reset_pack_impl(wp.tid(), x, pos4, counts_both, scalars, live, V, nb2)
 
 
+@wp.kernel
+def _k_mark_wholes(pos4: wp.array[wp.vec4], wholes: wp.array[wp.int32]):
+    """Points of one whole (0 or more) are no contacts of each other, whatever lies between them."""
+    i = wp.tid()
+    if wholes[i] >= 0 and pos4[i][3] == 0.0:
+        pos4[i] = wp.vec4(pos4[i][0], pos4[i][1], pos4[i][2], -1.0 - float(wholes[i]))
+
+
 @wp.kernel(grid_stride=False)
 def _k_prep_count_t0(pos4: wp.array[wp.vec4], faces: wp.array[wp.int32], edges: wp.array[wp.int32],
                      f_hx_raw: wp.array[wp.uint32], f_hyz_raw: wp.array[wp.vec2ui],
@@ -1893,8 +1903,11 @@ class CountingEngine:
                  vt_filters: torch.Tensor, ee_filters: torch.Tensor,
                  radius: float, epsilon: float, capacities: tuple[int, int],
                  cloth_counts: tuple[int, int, int] | None = None,
-                 cached_filters: tuple | None = None, live: torch.Tensor | None = None):
-        """live: int32 [3] on the GPU, how many of the positions, faces and edges count; the rest are
+                 cached_filters: tuple | None = None, live: torch.Tensor | None = None,
+                 wholes: torch.Tensor | None = None):
+        """wholes: int32 for each position, the number of the whole that it is part of, whose points never touch each
+        other, or -1. Read at each run.
+        live: int32 [3] on the GPU, how many of the positions, faces and edges count; the rest are
         room. Read at each run, so a captured graph follows it. All of them without it."""
         wp.init()
         device = positions.device
@@ -1909,6 +1922,7 @@ class CountingEngine:
         self.live = live if live is not None else torch.tensor(
             [self.V, self.nf, self.ne], dtype=torch.int32, device=device)
 
+        self.wholes = wholes
         self.vt_splits = (-1, -1) if cloth_counts is None else (cloth_counts[0], cloth_counts[1])
         self.ee_splits = (-1, -1) if cloth_counts is None else (cloth_counts[2], cloth_counts[2])
         self.side = 64 if max(self.nf, self.ne) >= 8192 else 32
@@ -1995,6 +2009,8 @@ class CountingEngine:
             from_torch(positions, dtype=wp.vec3), p4_wp,
             from_torch(self.counts_both), scalars_wp, live_wp, self.V, self.nb2,
         ], stream=st)
+        if self.wholes is not None:
+            wp.launch(_k_mark_wholes, self.V, inputs=[p4_wp, from_torch(self.wholes)], stream=st)
         wp.launch(_k_prep_count_t0, self.both_blocks * 256, block_dim=256, inputs=[
             p4_wp, from_torch(self.faces.reshape(-1)), from_torch(self.edges.reshape(-1)),
             from_torch(self.f_hx_raw, dtype=wp.uint32), from_torch(self.f_hyz_raw, dtype=wp.vec2ui),

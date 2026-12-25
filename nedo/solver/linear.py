@@ -426,6 +426,30 @@ def _cells(x: wp.array[wp.vec3], tets: wp.array2d[wp.int32], dm: wp.array[wp.mat
                             add_block(blocks, slot, 3 * a_ + c_, part * v)
 
 
+@wp.func
+def expected_depth(p: float, was: float, way: float, mass: float, dt: float, radius: float, stiffness: float):
+    """How deep a contact is likely to be at the end of the time step, to take its push there as a straight line.
+
+    The push grows with the square of the depth. Where the points are heading, at depth p, it can be a thousand times what
+    is needed, and a solve with the slope that it has there brings back only half of that depth. A contact that lasts is
+    mostly about as deep as at the start of the time step, `was`. One that is new, or presses harder than before, is at
+    least so deep that its push stops a weight `mass` that comes in by `way`: exact for a point by itself."""
+    depth = p
+    if was > 0.0:
+        depth = was
+    if way > 0.0 and mass > 0.0:
+        stop = wp.sqrt(mass * way * radius / stiffness) / dt
+        if was > 0.0 or stop < p:
+            depth = wp.max(was, stop)
+    return wp.min(wp.min(depth, 2.0 * p), radius)  # from 2 p on the line would pull at p
+
+
+@wp.func
+def line_push(p: float, at: float, radius: float, stiffness: float):
+    """The push at depth p on the straight line that touches the true one at depth `at`."""
+    return stiffness * at / radius * (2.0 * p - at)
+
+
 @wp.struct
 class Touch:
     """Contacts between surfaces: their corners, the corners' shares, how they resist, and of each point the first PLACES."""
@@ -450,7 +474,8 @@ def note(touch: Touch, ids: wp.vec4i, w: wp.vec4, hold: wp.mat33):
 
 @wp.func
 def pair(ids: wp.vec4i, w: wp.vec4, separation: wp.vec3, x: wp.array[wp.vec3], current: wp.array[wp.vec3], radius: float,
-         stiffness: float, friction: float, epsilon: float, touch: Touch, change: Forces):
+         stiffness: float, friction: float, epsilon: float, touch: Touch, change: Forces, mass: wp.array[float],
+         pinned: wp.array[wp.bool], dt: float, sheet: wp.array[int]):
     d = wp.length(separation)
     if d >= radius or d <= 0.0:
         return
@@ -464,12 +489,27 @@ def pair(ids: wp.vec4i, w: wp.vec4, separation: wp.vec3, x: wp.array[wp.vec3], c
     # Friction with the load that the contact had at the start of the time step. Where the points are heading they can be
     # deep in each other, and would stick at once.
     _, was = contact_potential(wp.dot(before, n), radius, stiffness)
+    depth = radius - d
+    # With solids the rest of the object leans on the points, far more than expected_depth() knows of.
+    if sheet.shape[0] > 0 and sheet[ids[0]] + sheet[ids[1]] + sheet[ids[2]] + sheet[ids[3]] > 0:
+        deep, light = wp.clamp(radius - wp.dot(before, n), 0.0, radius), float(0.0)
+        for k in range(4):
+            if not pinned[ids[k]] and mass[ids[k]] > 0.0:
+                light += w[k] * w[k] / mass[ids[k]]
+        if light > 0.0:
+            light = 1.0 / light
+        depth = expected_depth(radius - d, deep, wp.dot(before, n) - d, light, dt, radius, stiffness)
+        less = (load - line_push(radius - d, depth, radius, stiffness)) * n
+        for k in range(4):
+            add_force(change, ids[k], w[k] * less)
+        if deep <= 0.0:
+            _, was = contact_potential(radius - depth, radius, stiffness)
     if was < load:
         grips = friction * was
         less = slip_force(slip, n, friction * (load - was), epsilon)
         for k in range(4):
             add_force(change, ids[k], -w[k] * less)
-    note(touch, ids, w, resist_matrix(n, 2.0 * stiffness * (radius - d) / radius, grip(slip, n, grips, epsilon)))
+    note(touch, ids, w, resist_matrix(n, 2.0 * stiffness * depth / radius, grip(slip, n, grips, epsilon)))
 
 
 @wp.kernel(module="unique")
@@ -477,7 +517,7 @@ def _pairs(x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[w
            vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
            radius: float, stiffness: float, friction: float, table: FrictionTable, epsilon: float, edge_epsilon: float,
            counts: wp.array[int], drift: wp.array[wp.int32], bucket_ends: wp.array[wp.int32], bucket_radius: float,
-           stride: int, touch: Touch, change: Forces):
+           stride: int, touch: Touch, change: Forces, mass: wp.array[float], pinned: wp.array[wp.bool], dt: float, sheet: wp.array[int]):
     tid = wp.tid()
     count = _contact_bucket_limit(drift, bucket_ends, bucket_radius, radius, 0, int(counts[0]))
     for p in range(tid, count, stride):
@@ -486,7 +526,7 @@ def _pairs(x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[w
         hit, s, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
         if hit:
             pair(ids, wp.vec4(1.0, -bary[0], -bary[1], -bary[2]), s, x, current, radius, stiffness,
-                 pair_friction(friction, table, ids), epsilon, touch, change)
+                 pair_friction(friction, table, ids), epsilon, touch, change, mass, pinned, dt, sheet)
     count = _contact_bucket_limit(drift, bucket_ends, bucket_radius, radius, 1, int(counts[1]))
     for p in range(tid, count, stride):
         e, f = int(edge_a[p]), int(edge_b[p])
@@ -494,7 +534,7 @@ def _pairs(x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[w
         hit, s, st = _ee_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
         if hit:
             pair(ids, wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1]), s, x, current, radius, stiffness,
-                 pair_friction(friction, table, ids), epsilon, touch, change)
+                 pair_friction(friction, table, ids), epsilon, touch, change, mass, pinned, dt, sheet)
 
 
 @wp.kernel(module="unique")
@@ -533,7 +573,7 @@ def _rows(x: wp.array[wp.vec3], current: wp.array[wp.vec3], gradient: wp.array[w
           grown: wp.array[wp.vec3l], whose: wp.array[int], root: wp.array[float], reach: wp.array[wp.int64], bulge: wp.array[wp.vec3],
           level: wp.array2d[wp.int64], touch: Touch, matrix: wp.array[wp.mat33], inverse: wp.array[wp.mat33], right: wp.array[wp.vec3],
           gain: float, old: wp.array[wp.vec3], new: wp.array[wp.vec3], before: wp.array[wp.vec3], first: wp.array[wp.vec3],
-          slopes: wp.array[wp.int64]):
+          slopes: wp.array[wp.int64], sheet: wp.array[int]):
     """The rows of the matrix from their sums, with inertia and obstacles, and the first sweep."""
     i = wp.tid()
     if i == 0:
@@ -554,10 +594,17 @@ def _rows(x: wp.array[wp.vec3], current: wp.array[wp.vec3], gradient: wp.array[w
             slip = x[i] - current[i] - shift[i, shape]
             grips = mu * load
             _, was = contact_potential(gap - wp.dot(slip, n), radius, stiffness)
+            depth = radius - gap
+            if sheet.shape[0] > 0 and sheet[i] > 0:
+                deep = wp.clamp(depth + wp.dot(slip, n), 0.0, radius)
+                depth = expected_depth(radius - gap, deep, -wp.dot(slip, n), mass[i], dt, radius, stiffness)
+                force -= (load - line_push(radius - gap, depth, radius, stiffness)) * n
+                if deep <= 0.0:
+                    _, was = contact_potential(radius - depth, radius, stiffness)
             if was < load:
                 grips = mu * was
                 force += slip_force(slip, n, mu * (load - was), epsilon)
-            own += resist_matrix(n, 2.0 * stiffness * (radius - gap) / radius, grip(slip, n, grips, epsilon))
+            own += resist_matrix(n, 2.0 * stiffness * depth / radius, grip(slip, n, grips, epsilon))
     parts = matrix[diag[i]]
     own += parts
     matrix[diag[i]] = own
@@ -879,6 +926,8 @@ class Linear:
         self.shares = [make(*e.shape) if kind == "ties" else None for kind, _, e in elements]
         self.tied = [make(*e.shape, dtype=whole) if kind == "ties" else None for kind, _, e in elements]
         self.pull = [make(len(e)) if kind == "ties" else None for kind, _, e in elements]
+        # If contacts are taken at their expected depth: 1 at free points of sheets, -4 at pinned ones, else 0.
+        self.sheet = make(n if solver.config.expected_contact_depth else 0, dtype=whole)
         self.again = None  # a flag for a second solve
         if solver.config.second_solve:
             self.again, self.kept = make(1, dtype=whole), make(7, dtype=whole)
@@ -963,6 +1012,14 @@ class Linear:
             if kind == "ties":
                 for to, part in zip((tied, shares, pull), next(ties)):
                     to.copy_(part)
+        if len(self.sheet):
+            self.sheet.copy_(~model.pinned.reshape(-1) & (model.vertex_mass.reshape(-1) > 0))
+            if model.tets is not None:
+                solid = torch.zeros_like(self.sheet)
+                solid.scatter_reduce_(0, model.tets.long().flatten(), (model.tet_volume.reshape(-1) > 0).to(solid.dtype).repeat_interleave(4), "amax")
+                self.sheet.mul_(1 - solid)
+            # Points of rigid bodies are pinned here, but a loose body gives way. No contact with one, nor with another pin.
+            self.sheet.sub_(4 * model.pinned.reshape(-1).to(self.sheet.dtype))
         if self.again is not None:
             self._fit_second(model)
         self.pause.zero_()  # as in a new solver
@@ -1034,7 +1091,7 @@ class Linear:
         self.launch(_pairs, stride, [v(x), v(start), faces, edges, t(pairs.vertex_ids), t(pairs.face_ids), t(pairs.edge_a), t(pairs.edge_b),
                                      config.cloth_contact_radius, cloth_stiffness, friction, energy.friction_table,
                                      epsilon, solver.config.edge_eps, t(pair_counts), energy._drift_stats_wp, t(pairs.bucket_ends),
-                                     float(pairs.bucket_radius), stride, self.touch, self.sum.forces])
+                                     float(pairs.bucket_radius), stride, self.touch, self.sum.forces, mass, t(solver.model.pinned), config.dt, t(self.sheet)])
         for lips in self.terms(solver, "lips"):
             self.launch(_lips, len(lips.first), [v(x), t(lips.first), t(lips.second), v(lips.normal), t(lips.gap), float(lips.stiffness), self.touch])
         self.launch(_places, MOST, [self.touch, blocks, diag, extra, t(self.taken)])
@@ -1049,7 +1106,7 @@ class Linear:
                                     body_stiffness, material.friction, energy.friction_table, epsilon, diag, extra,
                                     self.sum.forces, t(grown, dtype=wp.vec3l), whose, t(self.root), t(self.reach), v(self.bulge), t(self.level),
                                     self.touch, matrix, inverse, v(self.right), 1 / middle,
-                                    v(old), v(new), v(self.before), v(self.first), t(self.slopes)])
+                                    v(old), v(new), v(self.before), v(self.first), t(self.slopes), t(self.sheet)])
         fixed = [rows, t(self.columns), matrix, inverse, v(self.right), t(self.taken), t(touch["places"].reshape(-1)),
                  t(touch["ids"], dtype=wp.vec4i), t(touch["share"], dtype=wp.vec4), t(touch["hold"], dtype=wp.mat33), whose, v(self.bulge),
                  t(self.level)]

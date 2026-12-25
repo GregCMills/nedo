@@ -176,6 +176,7 @@ class GridQuery:
                 positions, faces, edges, model.vertex_triangle_filter, model.edge_edge_filter,
                 radius, epsilon, (vt_cap, ee_cap), getattr(model, "cloth_counts", None),
                 cached_filters=cached_filters, live=getattr(detector, "live", None),
+                wholes=getattr(detector, "wholes", None),
             )
             if cached_filters is None:
                 detector._counting_filters = (self.counting.vt_flt, self.counting.ee_flt)

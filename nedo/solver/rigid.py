@@ -99,6 +99,11 @@ class Bodies:
     # Bodies on a rail (RigidBodies.lay): of each body the direction 3, 0 if it has none, where it started 3, a speed
     # that something of limited strength drives it at, that strength, a push, and how far it may get. Empty if on none.
     rails: wp.array2d[wp.float64]
+    # In a run with things that break: the smallest number of the free bodies that touch each other, itself included,
+    # directly or through others, -1 if something else acts on one of them. And their momentum 3, angular momentum 3,
+    # energy of motion, and whether the limiter held one of them back.
+    cluster: wp.array[wp.int32]
+    due: wp.array2d[wp.float64]
     tie: wp.array[float]  # N/m along the rail, of what an energy term holds it with (engine/physics/parting.py)
 
 
@@ -722,8 +727,11 @@ _SOLVE = r"""
     // GPU, all in one group, so that sums are added in a fixed order. In single precision, which the GPU does
     // 60 times faster: this only finds the way to go, and the next iteration measures anew what is left.
     typedef float real;
-    const int LIMIT = 40;
-    const real SHARE = 1.0e-6f;    // of the energy at stake that may be left: 1e-3 of the way
+    // What is left of the way is momentum that is lost. Many pieces side by side pass it on to each other, so a run
+    // with things that break (group) goes on for longer.
+    const bool close = group.shape[0] > 0;
+    const int LIMIT = close ? 400 : 40;
+    const real SHARE = close ? 1.0e-10f : 1.0e-6f;    // of the energy at stake that may be left: 1e-3 of the way
     const real NEAR = 1.0e-8f;     // m: bodies this close to their places, on average, are there
     auto pre = [&](const auto* u, const real* r, real* z) {  // u^T u z = r
         int d[6]; for (int i = 0, a = 0; i < 6; ++i) { d[i] = a - i; a += 6 - i; }  // u[i][j] at d[i] + j
@@ -779,10 +787,10 @@ _SOLVE = r"""
         __syncthreads();
         return t;
     };
-    const int KEPT = 24;  // bodies that one can touch
+    const int KEPT = 24;  // of the bodies that one touches, for so many the matrix is kept, for more it is worked out each time
     real u[21], r[6], x[6], z[6], q[6], c[36 * KEPT];
     int near = 0;
-    unsigned char next_to[KEPT];
+    unsigned char next_to[128];
     if (k == 0) any = 0;
     __syncthreads();
     if (on) {
@@ -790,15 +798,33 @@ _SOLVE = r"""
         for (int i = 0; i < 6; ++i) { r[i] = (real)right.data[6 * k + i]; x[i] = 0.0f; }
         for (int o = 0; o < some; ++o) if (touches(k, o)) {
             any = 1;
-            if (near < KEPT) { beside(k, o, c + 36 * near); next_to[near++] = o; }
+            if (near < KEPT) beside(k, o, c + 36 * near);
+            next_to[near++] = o;
         }
         pre(u, r, z);
     }
     __syncthreads();
+    if (close && !keep) {  // each body gets the smallest number of those that hang together by touch
+        __shared__ int name[128], more;
+        name[k] = on ? group.data[k] : 0;
+        __syncthreads();
+        for (bool go = true; go;) {
+            int least = name[k];
+            for (int o = 0; on && o < some; ++o) if (touches(k, o)) least = wp::min(least, name[o]);
+            __syncthreads();
+            if (k == 0) more = 0;
+            __syncthreads();
+            if (least < name[k]) { name[k] = least; more = 1; }
+            __syncthreads();
+            go = more != 0;
+            __syncthreads();
+        }
+        if (on) group.data[k] = name[k];
+    }
     const bool joined = any != 0 && !back;
     __syncthreads();
-    if (on && !keep) forget(k);
     if (!joined) {
+        if (on && !keep) forget(k);
         if (on) for (int i = 0; i < 6; ++i) step.data[6 * k + i] = z[i];
         return 0;
     }
@@ -813,7 +839,8 @@ _SOLVE = r"""
     for (int it = 0; it < LIMIT && rz > enough; ++it) {
         if (on) {
             own(u, p + 6 * k, q);
-            for (int a = 0; a < near; ++a) add(c + 36 * a, p + 6 * next_to[a], q);
+            for (int a = 0; a < near && a < KEPT; ++a) add(c + 36 * a, p + 6 * next_to[a], q);
+            for (int a = KEPT; a < near; ++a) { real m[36]; beside(k, next_to[a], m); add(m, p + 6 * next_to[a], q); }
         }
         __syncthreads();
         const real a = rz / dot(on ? p + 6 * k : z, q);
@@ -823,6 +850,8 @@ _SOLVE = r"""
         if (on) for (int i = 0; i < 6; ++i) p[6 * k + i] = z[i] + b * p[6 * k + i];
         __syncthreads();
     }
+    __syncthreads();
+    if (on && !keep) forget(k);
     if (on) {
         for (int i = 0; i < 6; ++i) step.data[6 * k + i] = x[i];
     }
@@ -836,6 +865,11 @@ _SOLVE = r"""
         for (int i = 0; i < 6; ++i) { r[6 * k + i] = (real)right.data[6 * k + i]; x[6 * k + i] = 0.0f; }
         pre(factor.data + 21 * k, r + 6 * k, z + 6 * k);
         for (int o = k + 1; o < some; ++o) joined = joined || touch.data[k * count + o];
+    }
+    for (bool go = close && !keep; go;) {
+        go = false;
+        for (int k = 0; k < some; ++k) for (int o = 0; o < some; ++o)
+            if (touches(k, o) && group.data[o] < group.data[k]) { group.data[k] = group.data[o]; go = true; }
     }
     if (!joined || back) {
         for (int i = 0; i < n; ++i) step.data[i] = z[i];
@@ -870,7 +904,7 @@ _SOLVE = r"""
 @wp.func_native(_SOLVE)
 def _together(tid: wp.int32, count: wp.int32, some: wp.int32, keep: wp.int32, back: wp.int32, factor: wp.array2d[wp.float32], right: wp.array2d[wp.float64],
               sums: wp.array2d[wp.int64], unit: wp.array[wp.vec2], touch: wp.array[wp.int32], at: wp.array[wp.vec3d], mass: wp.array[wp.float64], rate: wp.float64,
-              step: wp.array2d[wp.float64]) -> wp.int32: ...
+              group: wp.array[wp.int32], step: wp.array2d[wp.float64]) -> wp.int32: ...
 
 
 @wp.func_native("""
@@ -1021,10 +1055,15 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
             limit = b.rails[i, 7]
             if limit > wp.float64(0.0):  # what drives it at a speed, as strongly as it can
                 gain = wp.float64(DRIVE) * b.mass[i] * rate
-                drive = gain * (b.rails[i, 6] * dt - (here - travel(b, i, b.c[i])))
+                left_to_go = b.rails[i, 6] * dt - (here - travel(b, i, b.c[i]))
+                # What it pulls with at the end of this move, not at its start: a clamped pull has no stiffness, and
+                # from the start it went all the way forwards in one iteration and all the way back in the next.
+                drive = gain * (along * left_to_go - force) / (along + gain)
                 if wp.abs(drive) < limit:
                     along += gain
-                force += wp.clamp(drive, -limit, limit)
+                    force += gain * left_to_go
+                else:
+                    force += wp.clamp(drive, -limit, limit)
             if here >= b.rails[i, 9] and force > wp.float64(0.0):
                 force = wp.float64(0.0)
             firm = wp.float64(ACROSS) * along
@@ -1067,11 +1106,18 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
                 h[k, m] = s / p
                 b.factor[i, slot] = s / p
                 slot += 1
+    if b.cluster.shape[0] > 0 and i < count:  # -1: something else than free bodies acts on it
+        b.cluster[i] = i
+        if b.held[i] != 0 or b.mass[i] <= wp.float64(0.0) or wp.length_sq(rail(b, i)) > wp.float64(0.0):
+            b.cluster[i] = -1
+        for k in range(6, 27):  # only what is no free body adds resistance to a body's own row (contact_part, collect_point)
+            if b.sums[i * count + i, k] != wp.int64(0):
+                b.cluster[i] = -1
     if b.alone.shape[0] > 0 and b.alone.shape[0] < count:
         _together(i, count, b.alone.shape[0], 1, orders[1], b.factor, b.right, b.sums, b.unit, b.touch, b.c_at, b.mass,
-                  wp.float64(1.0) / (dt * dt), b.alone)
+                  wp.float64(1.0) / (dt * dt), b.cluster, b.alone)
     done = _together(i, count, count, 0, orders[1], b.factor, b.right, b.sums, b.unit, b.touch, b.c_at, b.mass,
-              wp.float64(1.0) / (dt * dt), b.step)
+              wp.float64(1.0) / (dt * dt), b.cluster, b.step)
     if b.rails.shape[0] > 0:
         first, last = int(i), int(wp.min(i + 1, b.rails.shape[0]))
         if done > 0:
@@ -1160,6 +1206,91 @@ def _finish(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int
     b.q[i] = q
 
 
+@wp.func
+def ends_here(status: wp.array[int], flag: wp.array[int]):
+    return flag.shape[0] == 0 or (flag[0] != 0 and status[0] == status[2] and status[1] == 0)
+
+
+@wp.func
+def spread(m: wp.float64, r: wp.vec3d):
+    """The inertia of a point of mass m at r."""
+    return m * (wp.dot(r, r) * wp.identity(n=3, dtype=wp.float64) - wp.outer(r, r))
+
+
+@wp.kernel
+def _have(b: Bodies, dt: wp.float64, status: wp.array[int], flag: wp.array[int]):
+    """The momentum of each group of free bodies that touch each other, before the forces between them."""
+    if not ends_here(status, flag):
+        return
+    g = wp.tid()
+    p, spin, energy, short = wp.vec3d(), wp.vec3d(), wp.float64(0.0), wp.float64(0.0)
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            push = b.mass[k] * (b.c_free[k] - b.c[k]) / dt
+            energy += wp.dot(push, push) / b.mass[k] + wp.dot(b.spin[k], spin_speed(b, k, b.q[k]))
+            if b.share[k] < 1.0:
+                short = wp.float64(1.0)
+            p += push
+            spin += wp.cross(b.c[k], push) + b.spin[k]
+    for k in range(3):
+        b.due[g, k] = p[k]
+        b.due[g, 3 + k] = spin[k]
+    b.due[g, 6] = energy
+    b.due[g, 7] = short
+
+
+@wp.kernel
+def _give_back(b: Bodies, status: wp.array[int], flag: wp.array[int]):
+    """Such a group has the momentum afterwards that it had. What the limiter and a solve that stopped early left out
+    comes back as one motion of the whole group, which changes nothing between its bodies. Where the limiter held one
+    back that could add energy: then they move more slowly against each other, so that the group has what it had."""
+    if not ends_here(status, flag):
+        return
+    g = wp.tid()
+    some, mass, middle = int(0), wp.float64(0.0), wp.vec3d()
+    p, spin = wp.vec3d(b.due[g, 0], b.due[g, 1], b.due[g, 2]), wp.vec3d(b.due[g, 3], b.due[g, 4], b.due[g, 5])
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            some += 1
+            mass += b.mass[k]
+            middle += b.mass[k] * b.c[k]
+            p -= b.mass[k] * b.v[k]
+            spin -= wp.cross(b.c[k], b.mass[k] * b.v[k]) + b.spin[k]
+    if some == 0:
+        return
+    middle = middle / mass
+    inertia = wp.mat33d()
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            r = wp.quat_to_matrix(b.q[k])
+            inertia += r * b.inertia[k] * wp.transpose(r) + spread(b.mass[k], b.c[k] - middle)
+    lever = wp.inverse(inertia)
+    speed, turning = p / mass, lever * (spin - wp.cross(middle, p))
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            r = wp.quat_to_matrix(b.q[k])
+            b.v[k] = b.v[k] + speed + wp.cross(turning, b.c[k] - middle)
+            b.spin[k] = b.spin[k] + r * (b.inertia[k] * (wp.transpose(r) * turning))
+    if b.due[g, 7] == wp.float64(0.0):
+        return
+    p, spin = wp.vec3d(b.due[g, 0], b.due[g, 1], b.due[g, 2]), wp.vec3d(b.due[g, 3], b.due[g, 4], b.due[g, 5])
+    spin -= wp.cross(middle, p)
+    speed, turning = p / mass, lever * spin  # of all as one
+    energy, least = wp.float64(0.0), wp.dot(p, p) / mass + wp.dot(spin, turning)
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            energy += b.mass[k] * wp.dot(b.v[k], b.v[k]) + wp.dot(b.spin[k], spin_speed(b, k, b.q[k]))
+    if energy <= b.due[g, 6]:
+        return
+    part = wp.sqrt(wp.max(b.due[g, 6] - least, wp.float64(0.0)) / wp.max(energy - least, wp.float64(1.0e-300)))
+    for k in range(g, b.due.shape[0]):
+        if b.cluster[k] == g:
+            r = wp.quat_to_matrix(b.q[k])
+            whole_v, whole_spin = speed + wp.cross(turning, b.c[k] - middle), r * (b.inertia[k] * (wp.transpose(r) * turning))
+            b.v[k] = whole_v + part * (b.v[k] - whole_v)
+            b.spin[k] = whole_spin + part * (b.spin[k] - whole_spin)
+
+
 def warps(count):
     """Threads for so many, in whole groups of 256: add_together needs all of each."""
     return (count + 255) // 256 * 256
@@ -1197,15 +1328,11 @@ class RigidBodies:
         zeros = lambda *shape, dtype=torch.float64: torch.zeros(shape, dtype=dtype, device=device)
         ahead = zeros(n, 4)
         ahead[:, 3] = 1.0
-        # A single point stops it within the contact distance r: m v^2 / 2 = k r^2 / 3.
-        stiffness = 1.5 * STOPS**2 / config.body_contact_radius**2 * double(mass if stops is None else stops)
         local = double(local)
-        reach = zeros(n).scatter_reduce_(0, self.owners.long(), local.norm(dim=1), "amax")
-        # A contact pressed together to nothing: its force k r, its stiffness 2 k, and that of friction at rest (grip).
-        hardest = stiffness.clamp_min(max(config.body_contact_stiffness, config.cloth_contact_stiffness))
-        radius = max(config.body_contact_radius, config.cloth_contact_radius)
-        slides = 2 * MOST_FRICTION * radius / (config.friction_eps * config.dt)
-        unit = units(CONTACTS * radius * (1 + MOST_FRICTION) * hardest, CONTACTS * max(2.0, slides) * hardest, reach)
+        self.config = config
+        self.wholes = None  # which bodies one_whole is for, a bool for each
+        self.stuck = None  # which bodies stay where they are for good, a bool for each: hold() leaves them alone
+        stiffness, unit = self._firmness(double(mass if stops is None else stops), self.owners, local)
         t = dict(index=zeros(len(owner), dtype=torch.int32), unit=unit, full=zeros(n, dtype=torch.int32), lead=lead, local=local, r_to=zeros(n, 3, 3), c_to=double(centre),
                  mass=double(mass), stiffness=stiffness.float(), inertia=double(inertia), v=double(velocity),
                  spin=double(spin), before=double(velocity), held=zeros(n, dtype=torch.int32), spin_held=zeros(n, 3), step=zeros(n, 6), share=zeros(n, dtype=torch.float32),
@@ -1228,8 +1355,54 @@ class RigidBodies:
         self.struct.reach = self.struct.most = self.struct.part = from_torch(torch.zeros(0, device=device))
         self.no_vectors = torch.zeros((0, 3), device=device)
         self.struct.rails, self.struct.tie = from_torch(torch.zeros((0, 10), dtype=torch.float64, device=device)), self.struct.point
+        self.struct.cluster, self.struct.due = from_torch(self.none), self.struct.alone
         self.hung = None  # cells with corners among the points
         self.no_planes = torch.zeros((0, 0, 3), device=device)
+
+    def _firmness(self, stops, owner, local):
+        """How stiff each body's contacts are, and the units of its sums."""
+        config = self.config
+        # A single point stops it within the contact distance r: m v^2 / 2 = k r^2 / 3.
+        stiffness = 1.5 * STOPS**2 / config.body_contact_radius**2 * stops
+        reach = torch.zeros_like(stops).scatter_reduce_(0, owner.long(), local.norm(dim=1), "amax")
+        # A contact pressed together to nothing: its force k r, its stiffness 2 k, and that of friction at rest (grip).
+        hardest = stiffness.clamp_min(max(config.body_contact_stiffness, config.cloth_contact_stiffness))
+        radius = max(config.body_contact_radius, config.cloth_contact_radius)
+        slides = 2 * MOST_FRICTION * radius / (config.friction_eps * config.dt)
+        return stiffness, units(CONTACTS * radius * (1 + MOST_FRICTION) * hardest, CONTACTS * max(2.0, slides) * hardest, reach)
+
+    def rearrange(self, owner, local, mass, inertia, stops, places):
+        """Share the points out anew among as many bodies, in place, so that a captured graph follows: a body has come apart.
+        owner, local, mass, inertia, stops: as at first. places: arrays by name of what else changes (KEPT)."""
+        double = lambda a: torch.as_tensor(a, dtype=torch.float64, device=self.device)
+        self.owners.copy_(torch.as_tensor(owner, dtype=torch.int32, device=self.device))
+        self.t["local"].copy_(double(local))
+        first = torch.full((self.count,), self.points, device=self.device).scatter_reduce_(
+            0, self.owners.long(), torch.arange(self.points, device=self.device), "amin")
+        self.t["lead"].copy_(first[self.owners.long()] == torch.arange(self.points, device=self.device))
+        stiffness, unit = self._firmness(double(stops), self.owners, self.t["local"])
+        for name, a in dict(mass=double(mass), inertia=double(inertia), stiffness=stiffness, unit=unit, **places).items():
+            self.t[name].copy_(torch.as_tensor(a, device=self.device))
+        self.t["owner"][self.t["index"].long()] = self.owners
+
+    def keep_momentum(self):
+        """Bodies that only touch each other lose none of their momentum, however many. Before a graph is captured."""
+        self.cluster = torch.full((MOST,), -1, dtype=torch.int32, device=self.device)
+        self.due = torch.zeros((self.count, 8), dtype=torch.float64, device=self.device)
+        self.struct.cluster, self.struct.due = from_torch(self.cluster), from_torch(self.due)
+
+    def one_whole(self, detector):
+        """Tell the search for contacts whose points never touch each other: those of each body in `wholes`."""
+        if self.wholes is None:
+            return
+        owner = self.t["owner"].long()
+        mine = torch.where((owner >= 0) & self.wholes[owner.clamp_min(0)], owner, -1).to(torch.int32)
+        ids = getattr(detector, "surface_ids", None)
+        mine = mine if ids is None else mine[ids.long()]
+        if getattr(detector, "wholes", None) is None:
+            detector.wholes = mine.contiguous()
+        else:
+            detector.wholes.copy_(mine)
 
     KEPT = ("c", "q", "v", "spin", "before", "c_free", "q_free", "c_from", "q_from", "step", "share", "c_at", "c_to", "r_to",
             "c_best", "q_best", "held", "c_held", "q_held", "spin_held")
@@ -1272,10 +1445,15 @@ class RigidBodies:
             self.t[k].copy_(a)
 
     def hold(self, goals):
-        """For the next step, which bodies are held and where they are at its end. goals: for each body
+        """For the next step, which bodies are held and where they are at its end. goals: for each body, or the first ones,
         whether it is held, its centre, its turn as a quaternion and its angular momentum, 11 numbers."""
         for name, a in zip(("held", "c_held", "q_held", "spin_held"), goals.split((1, 3, 4, 3), 1)):
-            self.t[name].copy_(a if name != "held" else a[:, 0])
+            now = self.t[name][:len(goals)]
+            a = a if name != "held" else a[:, 0]
+            if self.stuck is not None:
+                stuck = self.stuck[:len(goals)]
+                a = torch.where(stuck if name == "held" else stuck[:, None], now, a.to(now.dtype))
+            now.copy_(a)
 
     def launch(self, kernel, count, inputs, **options):
         with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
@@ -1335,5 +1513,10 @@ class RigidBodies:
 
     def finish(self, dt, status=None, flag=None):
         none = from_torch(self.none)
-        self.launch(_finish, self.count, [self.struct, dt, none if status is None else status,
-                                          none if flag is None else flag])
+        status, flag = none if status is None else status, none if flag is None else flag
+        evens = self.struct.due.shape[0] > 0
+        if evens:
+            self.launch(_have, self.count, [self.struct, dt, status, flag])
+        self.launch(_finish, self.count, [self.struct, dt, status, flag])
+        if evens:
+            self.launch(_give_back, self.count, [self.struct, status, flag])

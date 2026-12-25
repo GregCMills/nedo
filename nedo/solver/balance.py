@@ -17,7 +17,8 @@ of their step, the same for all, so that no point goes further than SHARE of the
 each other in the time step: the network has to make up for it inside the objects. It keeps its memory as its own move
 left it. LAST iterations without the network end the time step, for what is then left between whole objects. There
 the step is shortened by the smallest share that the limiter gives to any point: were only the points at the
-contact held back, the rest of a soft object would be pushed onto them.
+contact held back, the rest of a soft object would be pushed onto them. With SolverConfig.finish_held_objects off, a step
+in which only held or led things ask goes without them.
 
 What the limiter holds back of the last of these steps is missing in the places, but still counts for the speeds: what comes
 fast waits in front of a sheet until that gives way, and keeps its momentum meanwhile (_keep_speed).
@@ -60,10 +61,34 @@ def counts(a: int, b: int):
     return a == _STIFF_ONE or b == _STIFF_ONE or (a > 0 and b > 0 and (a == _HARD or b == _HARD))
 
 
+@wp.kernel
+def _who_is_led(b: Bodies, group: wp.array[wp.int32], rigid: int, led: wp.array[int]):
+    """Of each row whether it goes nowhere by itself: a body that is led in this time step, or a soft object with rigid
+    parts that are all led."""
+    k = wp.tid()
+    parts, free = int(0), int(0)
+    if k < rigid:
+        parts, free = 1, wp.int32(b.held[k] == 0)
+    elif group.shape[0] > 0:
+        for i in range(rigid):
+            if group[i] == k:
+                parts += 1
+                free += wp.int32(b.held[i] == 0)
+    led[k] = wp.int32(parts > 0 and free == 0)
+
+
 @wp.func
-def speed_apart(owner: wp.array[wp.int32], kind: wp.array[wp.int32], v: wp.array[wp.vec3], i: int, j: int):
+def kind_now(owner: wp.array[wp.int32], kind: wp.array[wp.int32], led: wp.array[int], i: int):
+    """What a point belongs to. What is led counts like any soft object, so a loose hard body on it still asks."""
+    if kind[i] > _SOFT and led.shape[0] > 0 and led[wp.max(owner[i], 0)] != 0:
+        return _SOFT
+    return kind[i]
+
+
+@wp.func
+def speed_apart(owner: wp.array[wp.int32], kind: wp.array[wp.int32], led: wp.array[int], v: wp.array[wp.vec3], i: int, j: int):
     """How fast two points move against each other, -1 if they do not count."""
-    if owner[i] != owner[j] and counts(kind[i], kind[j]):
+    if owner[i] != owner[j] and counts(kind_now(owner, kind, led, i), kind_now(owner, kind, led, j)):
         return wp.length(v[i] - v[j])
     return -1.0
 
@@ -73,28 +98,28 @@ def _near(owner: wp.array[wp.int32], kind: wp.array[wp.int32], x: wp.array[wp.ve
           points: wp.array2d[wp.vec3], shift: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], radius: float, dt: float,
           faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
           vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32], edge_a: wp.array[wp.int32],
-          edge_b: wp.array[wp.int32], pair_counts: wp.array[int], stride: int, seen: wp.array[float]):
+          edge_b: wp.array[wp.int32], pair_counts: wp.array[int], stride: int, led: wp.array[int], seen: wp.array[float]):
     """The highest speed at which objects move against each other, or against an obstacle, where they are near and it
-    counts. The contact pairs say where that is."""
+    counts. The contact pairs say where that is. led: empty, or which objects do not ask."""
     tid = wp.tid()
     fastest = float(-1.0)
     if tid < kind.shape[0]:
-        if kind[tid] != _HARD and counts(kind[tid], 0):
+        if kind[tid] != _HARD and counts(kind_now(owner, kind, led, tid), 0):
             for shape in range(points.shape[1]):
                 way = v[tid] * dt - shift[tid, shape]
                 gap = wp.dot(x[tid] - points[tid, shape], normals[tid, shape])
                 if gap + wp.min(wp.dot(way, normals[tid, shape]), 0.0) < 2.0 * radius:
                     fastest = wp.max(fastest, wp.length(way) / dt)
     for pair in range(tid, int(pair_counts[0]), stride):
-        fastest = wp.max(fastest, speed_apart(owner, kind, v, vertices[pair], faces[face_ids[pair], 0]))
+        fastest = wp.max(fastest, speed_apart(owner, kind, led, v, vertices[pair], faces[face_ids[pair], 0]))
     for pair in range(tid, int(pair_counts[1]), stride):
-        fastest = wp.max(fastest, speed_apart(owner, kind, v, edges[edge_a[pair], 0], edges[edge_b[pair], 0]))
+        fastest = wp.max(fastest, speed_apart(owner, kind, led, v, edges[edge_a[pair], 0], edges[edge_b[pair], 0]))
     if fastest >= 0.0:
         wp.atomic_max(seen, 0, fastest)
 
 
 @wp.kernel
-def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.array[float], dt: float,
+def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.array[float], called: wp.array[float], dt: float,
            near: wp.array[int], running: wp.array[int], beside: wp.array[int]):
     """What a soft object's turn is about: any point near its middle will do, the matrix knows where the mass is. And
     which iterations come now, those with whole objects beside the network or those without."""
@@ -102,6 +127,8 @@ def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.a
     if lead[i] >= 0:
         b.c_at[i] = wp.vec3d(x[lead[i]])
     if i == 0:
+        if called.shape[0] > 0:
+            seen[0] = wp.max(seen[0], called[0])
         near[0] = wp.int32(seen[0] >= 0.0)
         b.most[0] = wp.max(9.81 * dt * dt, SHARE * seen[0] * dt)
         beside[0] = near[0]
@@ -360,7 +387,7 @@ class Balance:
         rigid = 0 if solver.bodies is None else solver.bodies.count
         stiff = free_objects(solver.model, solver.bodies)[3]
         count = min(MOST, rigid + len(stiff))  # of too many the smallest go without
-        if not len(stiff) or count == rigid or not (rigid or stiff.max() > STIFF * (1.0 if solver.room is None else 0.5)):
+        if not len(stiff) or count == rigid or not (rigid or solver.called is not None or stiff.max() > STIFF * (1.0 if solver.room is None else 0.5)):
             return None
         if solver.room is not None:
             count = max(count, min(MOST, rigid + 2 * len(stiff) + 16))
@@ -408,8 +435,10 @@ class Balance:
         for struct in (self.struct, self.struct_beside):
             for k, a in t.items():
                 setattr(struct, k, from_torch(a, dtype=kinds.get(k)))
+            struct.cluster, struct.due = from_torch(torch.zeros(0, dtype=torch.int32, device=device)), from_torch(double(0, 6))
             if bodies is not None:
                 struct.rails, struct.tie = bodies.struct.rails, bodies.struct.tie
+                struct.cluster, struct.due = bodies.struct.cluster, bodies.struct.due
             struct.own = from_torch(torch.zeros((0, 3), device=device), dtype=wp.vec3)
             struct.alone = from_torch(double(0, 6))
             struct.reach = struct.most = struct.part = from_torch(torch.zeros(0, device=device))
@@ -430,7 +459,11 @@ class Balance:
         self.net = torch.zeros((count * LANES, 8), dtype=torch.int64, device=device)
         self.struct.inert, self.struct.net = from_torch(self.inert), from_torch(self.net)
         self.seen = torch.full((1,), -1.0, device=device)
+        self.called = torch.zeros(0, device=device) if solver.called is None else solver.called
         ints = lambda *n: torch.zeros(n, dtype=torch.int32, device=device)
+        # Of each row whether it is led, and as `seen` how fast the others come. Empty: whoever asks also gets the end of the step.
+        apart = rigid and not solver.config.finish_held_objects
+        self.led, self.nobody, self.loose = ints(count if apart else 0), ints(0), torch.full((1 if apart else 0,), -1.0, device=device)
         # For _keep_speed: whether it is asked for, which objects touch, in which group each is, and for each group how
         # fast its things came and how much of the speed they may keep.
         self.held, self.links, self.together, self.line = ints(1), ints(count, (count + 31) // 32), ints(count), ints(count)
@@ -532,10 +565,17 @@ class Balance:
         stride = max(min(most, THREADS), self.points)
         static, vec, seen = solver.base_energy.static, lambda a: from_torch(a, dtype=wp.vec3), from_torch(self.seen)
         config = solver.model.config
-        self.launch(_near, stride, [from_torch(self.objects), from_torch(self.kind), vec(x), vec(velocity),
-                                    *map(vec, self.planes(planes)), config.body_contact_radius, config.dt, static[1], static[6], *map(from_torch, (
-            pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)), stride, seen])
-        self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, config.dt, near, running, beside])
+        asks = lambda led, seen: self.launch(_near, stride, [
+            from_torch(self.objects), from_torch(self.kind), vec(x), vec(velocity), *map(vec, self.planes(planes)),
+            config.body_contact_radius, config.dt, static[1], static[6], *map(from_torch, (
+                pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b, pair_counts)), stride, from_torch(led), seen])
+        asks(self.nobody, seen)
+        if len(self.led):
+            self.loose.fill_(-1.0)
+            self.launch(_who_is_led, self.count, [self.struct, from_torch(self.nobody if self.group is None else self.group), self.rigid,
+                                                  from_torch(self.led)])
+            asks(self.led, from_torch(self.loose))
+        self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, from_torch(self.called), config.dt, near, running, beside])
         self.inert.zero_()
         self.launch(_weigh, warps(self.points), [self.struct, near, vec(x)])
 

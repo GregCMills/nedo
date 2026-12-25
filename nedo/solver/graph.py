@@ -21,7 +21,7 @@ from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, S
 from ..warp_utils import from_torch, recording, stream_from_torch
 from .balance import EACH, LAST, Balance
 from .flight import OPENING
-from .guard import SECOND, SOLVED
+from .guard import _DOWN, SOLVED
 from .linear import Linear
 
 # Status buffer layout shared between Python and captured Warp kernels.
@@ -113,9 +113,10 @@ def _go_on(status: wp.array[int], condition: wp.array[int], running: wp.array[in
 
 
 @wp.kernel
-def _is_due(status: wp.array[int], near: wp.array[int], due: wp.array[int]):
-    """Whether the time step got to its end, and ends with iterations that only move whole objects."""
-    due[0] = wp.int32(near[0] != 0 and status[_REFRESH] == 0 and status[ITER_INDEX] >= status[_LIMIT])
+def _is_due(status: wp.array[int], near: wp.array[int], loose: wp.array[float], due: wp.array[int]):
+    """Whether the time step got to its end, and ends with iterations that only move whole objects.
+    loose: empty, or -1 if only held things ask (Balance.start)."""
+    due[0] = wp.int32(near[0] != 0 and (loose.shape[0] == 0 or loose[0] >= 0.0) and status[_REFRESH] == 0 and status[ITER_INDEX] >= status[_LIMIT])
 
 
 @wp.kernel
@@ -380,8 +381,8 @@ class IterationGraph:
             self.whole_objects()
             self._launch_due()
         if self.linear is not None:
-            counts = self.solver.guard.counts[SECOND:]
-            kept = counts.clone()  # this is no time step
+            counts = self.solver.guard.counts[_DOWN:]
+            kept = counts.clone()  # this is no time step, and _after_second puts back what no _begin_second kept
             self.straight()
             if self.linear.again is not None:
                 self._second_solve(self.gradient())
@@ -433,7 +434,7 @@ class IterationGraph:
                            self.near_wp, self.running_wp, self.beside_wp)
 
     def _launch_due(self):
-        wp.launch(_is_due, 1, inputs=[self.status_wp, self.near_wp, self.due_wp])
+        wp.launch(_is_due, 1, inputs=[self.status_wp, self.near_wp, from_torch(self.balance.loose), self.due_wp])
 
     def whole_objects(self):
         """An iteration without the network that moves each free object as a whole (balance.py)."""

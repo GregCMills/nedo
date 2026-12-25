@@ -76,14 +76,27 @@ class SolverConfig:
     # follow each other in one run need the same number, or the mesh that they begin with would change results.
     loss_sweeps: int | None = None
     # A second linear solve in the time steps whose first one leaves much, which costs those steps about 40% more
-    # (solver/linear.py, look). Off: the same bits as without this setting.
+    # (solver/linear.py, look). Off: the same bits as without this setting. Scenes turn it on (engine/scene, steady_cloth).
     second_solve: bool = False
+    # Whether the caller may ask for whole objects (solver/balance.py) in time steps of its choice, through Solver.called.
+    # A blast does (engine/physics/blast.py): it squashes a soft thing far harder than it pushes it.
+    whole_on_call: bool = False
+    # The linear solve takes the push of each contact of a sheet at the depth that it is likely to have at the end of the time step, not
+    # where its points are heading (solver/linear.py, expected_depth). Off: the same bits as without this setting.
+    expected_contact_depth: bool = False
+    # Whether a time step also ends with whole objects (solver/balance.py) if only held things ask for them: led bodies, and
+    # soft objects whose rigid parts are all led. False: saves time where cloth lies on these, but cloth slides off more slowly.
+    # Only together with second_solve.
+    finish_held_objects: bool = True
 
     def __post_init__(self):
         if self.collision_backend not in ("grid", "counting"):
             raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
+        if not self.finish_held_objects and not self.second_solve:
+            raise ValueError("finish_held_objects=False needs second_solve=True: without a second solve thin loose cloth on a led "
+                             "body can then climb into the air for no reason, as a silk shawl did in 8 of 8 runs")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
         if self.graph_pair_reserve is not None:
