@@ -94,9 +94,7 @@ class Sum:
         self.forces = Forces()
         self.forces.total = from_torch(self.total, dtype=wp.vec3l)
         self.forces.large = from_torch(self.large, dtype=wp.vec3)
-        if self.total.device not in _spilled:
-            _spilled[self.total.device] = torch.zeros(1, dtype=torch.int32, device=device)
-        self.forces.spilled = from_torch(_spilled[self.total.device])
+        self.forces.spilled = from_torch(counter_of_spills(self.total.device))
 
     def launch(self, kernel, count, inputs):
         if self.total.device.type == "cpu":
@@ -190,6 +188,13 @@ def add_once(out, ids, values):
     units = (values.double() / unit).round().long()
     units = torch.zeros(out.shape, dtype=torch.int64, device=out.device).index_add_(0, ids, units)
     return out.add_((units.double() * unit).to(out.dtype))
+
+
+def counter_of_spills(device):
+    """What spilled() adds up of this device."""
+    if device not in _spilled:
+        _spilled[device] = torch.zeros(1, dtype=torch.int32, device=device)
+    return _spilled[device]
 
 
 def spilled():

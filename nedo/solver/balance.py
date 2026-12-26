@@ -120,7 +120,7 @@ def _near(owner: wp.array[wp.int32], kind: wp.array[wp.int32], x: wp.array[wp.ve
 
 @wp.kernel
 def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.array[float], called: wp.array[float], dt: float,
-           near: wp.array[int], running: wp.array[int], beside: wp.array[int]):
+           near: wp.array[int], running: wp.array[int], beside: wp.array[int], flags: wp.array[int]):
     """What a soft object's turn is about: any point near its middle will do, the matrix knows where the mass is. And
     which iterations come now, those with whole objects beside the network or those without."""
     i = wp.tid()
@@ -133,6 +133,8 @@ def _start(b: Bodies, lead: wp.array[wp.int32], x: wp.array[wp.vec3], seen: wp.a
         b.most[0] = wp.max(9.81 * dt * dt, SHARE * seen[0] * dt)
         beside[0] = near[0]
         running[0] = 1 - near[0]
+        if flags.shape[0] > 0 and near[0] == 0:
+            flags[0] = 1  # not foreseen (course.py)
         seen[0] = -1.0
 
 
@@ -426,7 +428,7 @@ class Balance:
                      **dict.fromkeys(("q", "q_free", "q_from", "q_best", "q_held"), wp.quatd), inertia=wp.mat33d, r_to=wp.mat33d, unit=wp.vec2)
         bodies = solver.bodies
         if bodies is not None:  # from now on theirs are the first rows of these
-            for k in ("stiffness", "unit", "full", "held", "share", "step", "mass", "inertia", "r_to", "c", "c_free", "c_from", "c_at", "c_to", "c_best",
+            for k in ("stiffness", "unit", "full", "held", "share", "factor", "step", "mass", "inertia", "r_to", "c", "c_free", "c_from", "c_at", "c_to", "c_best",
                       "c_held", "spin_held", "v", "spin", "before", "q", "q_free", "q_from", "q_best", "q_held"):
                 t[k][:rigid].copy_(bodies.t[k])
                 bodies.t[k] = t[k][:rigid]
@@ -558,9 +560,9 @@ class Balance:
         with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
             wp.launch(kernel, count, inputs=inputs, device=str(self.device), **options)
 
-    def start(self, solver, x, velocity, planes, pairs, pair_counts, near, running, beside):
+    def start(self, solver, x, velocity, planes, pairs, pair_counts, near, running, beside, flags):
         """Before the first iteration of a time step, and after new contact pairs. near becomes 1 if whole objects
-        are asked for, else 0."""
+        are asked for, else 0. flags: the course's (course.py), if it counts on them, or empty."""
         most = max(len(pairs.vertex_ids), len(pairs.edge_a), self.points)
         stride = max(min(most, THREADS), self.points)
         static, vec, seen = solver.base_energy.static, lambda a: from_torch(a, dtype=wp.vec3), from_torch(self.seen)
@@ -575,7 +577,7 @@ class Balance:
             self.launch(_who_is_led, self.count, [self.struct, from_torch(self.nobody if self.group is None else self.group), self.rigid,
                                                   from_torch(self.led)])
             asks(self.led, from_torch(self.loose))
-        self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, from_torch(self.called), config.dt, near, running, beside])
+        self.launch(_start, self.count, [self.struct_beside, from_torch(self.lead), vec(x), seen, from_torch(self.called), config.dt, near, running, beside, from_torch(flags)])
         self.inert.zero_()
         self.launch(_weigh, warps(self.points), [self.struct, near, vec(x)])
 
@@ -612,6 +614,8 @@ class Balance:
         """An iteration without the network: moves x."""
         vec = lambda a: from_torch(a, dtype=wp.vec3)
         self.solve(self.struct, from_torch(self.no_orders), solver, x, start, gradient, planes, snapshot.contacts, pair_counts)
+        if solver.lines is not None:
+            solver.lines.stay(self.struct, self.count)
         self.launch(_gently, self.count, [self.struct, from_torch(self.limit), from_torch(self.reach)])
         self.launch(_carry, self.points, [self.struct, self.rigid, vec(x), vec(self.move), from_torch(self.share)])
         dat = solver.dat

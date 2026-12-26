@@ -82,7 +82,7 @@ class SolverConfig:
     # A blast does (engine/physics/blast.py): it squashes a soft thing far harder than it pushes it.
     whole_on_call: bool = False
     # The linear solve takes the push of each contact of a sheet at the depth that it is likely to have at the end of the time step, not
-    # where its points are heading (solver/linear.py, expected_depth). Off: the same bits as without this setting.
+    # where its points are heading (solver/linear.py, expected_depth). Off: the same bits as without this setting. Scenes turn it on with the second solve.
     expected_contact_depth: bool = False
     # Whether a time step also ends with whole objects (solver/balance.py) if only held things ask for them: led bodies, and
     # soft objects whose rigid parts are all led. False: saves time where cloth lies on these, but cloth slides off more slowly.

@@ -242,7 +242,12 @@ def _begin(b: Bodies, dt: wp.float64, damping: wp.float64, gravity: wp.float64):
         gained = wp.clamp(wp.dot(b.v[i] - b.before[i], d) * dt, wp.min(fall, wp.float64(0.0)), wp.max(fall, wp.float64(0.0)))
         b.c_from[i] = b.c[i]
         b.q_from[i] = b.q[i]
-        head_for(b, i, c + gained * d, b.q[i])
+        goal = c + gained * d
+        # Not past where it is stopped: along_rail() lets no move go further, and none takes this start back.
+        past = travel(b, i, goal) - wp.max(b.rails[i, 9], travel(b, i, b.c[i]))
+        if past > wp.float64(0.0):
+            goal -= past * d
+        head_for(b, i, goal, b.q[i])
         return
     c = b.c[i] + dt * b.v[i]
     b.c_free[i] = c - wp.vec3d(wp.float64(0.0), fall, wp.float64(0.0))
@@ -1154,16 +1159,10 @@ def _newton(b: Bodies, dt: wp.float64, orders: wp.array[int], tolerance: float):
             set_goal(b, k)
 
 
-@wp.kernel
-def _allow(b: Bodies, reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
-           displacement: wp.array[wp.vec3], fractions: wp.array[float], radius: float):
-    """The smallest share of its way that any point of a body may go: past no other surface, and not beyond the
-    distance for which the contact pairs are known."""
-    k = wp.tid()
-    i = b.index[k]
-    share = fractions[i]
-    d = displacement[i]
-    offset = current[i] - reference[i]
+@wp.func
+def allowed(share: float, d: wp.vec3, offset: wp.vec3, radius: float):
+    """The share of its way d that a point may go which is `offset` from where the contact pairs were looked for: at most the given
+    one, and not beyond `radius` from there."""
     a = wp.dot(d, d)
     if a > 0.0 and wp.length(offset + share * d) > radius:
         h = wp.dot(offset, d)
@@ -1174,8 +1173,17 @@ def _allow(b: Bodies, reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
             root = -c / wp.max(h + disc, 1.0e-30)
         else:
             root = (disc - h) / a
-        share = wp.min(share, wp.clamp(root, 0.0, 1.0))
-    wp.atomic_min(b.share, b.owner[i], share)
+        return wp.min(share, wp.clamp(root, 0.0, 1.0))
+    return share
+
+
+@wp.kernel
+def _allow(b: Bodies, reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
+           displacement: wp.array[wp.vec3], fractions: wp.array[float], radius: float):
+    """The smallest share of its way that any point of a body may go: past no other surface, and not beyond the
+    distance for which the contact pairs are known."""
+    i = b.index[wp.tid()]
+    wp.atomic_min(b.share, b.owner[i], allowed(fractions[i], displacement[i], current[i] - reference[i], radius))
 
 
 @wp.kernel

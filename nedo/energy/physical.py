@@ -3,7 +3,7 @@ from torch.autograd.function import once_differentiable
 import warp as wp
 
 from ..config import SolverConfig
-from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from ..warp_utils import KernelLauncher, from_torch, pair_threads, warp_stream
 from .kernels import (
     EnergyTrajectory,
     FrictionTable,
@@ -103,7 +103,7 @@ class Energy:
         self.launcher = KernelLauncher()
         sm_count = wp.get_device(str(model.rest.device)).sm_count
         self.bins = max(len(model.rest), len(model.faces), len(model.bending_indices))
-        self.contact_launch_size = sm_count * 12 * 256
+        self.contact_launch_size = pair_threads(sm_count, len(model.rest))
         if sm_count == 0:  # the CPU reports 0 SMs, which made the contact gradient launch empty
             self.contact_launch_size = 1 << 30
         self.has_cloth_elasticity = model.tets is None

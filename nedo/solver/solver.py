@@ -62,6 +62,7 @@ class Solver:
         of which those past the mesh's own do not matter but must be finite."""
         self.room = room
         self.bodies = None  # rigid ones that move by themselves (rigid.py). Set it before the first step
+        self.lines = None  # ropes and threads (lines.py), likewise
         if room is not None:
             from .room import RoomyDetector, pad, pin_indices as with_spare
 
@@ -244,7 +245,7 @@ class Solver:
         if self.dat is None:
             return proposed
         current = state.positions if state.candidate is None else state.candidate
-        projection = self.dat.project(state.collision_snapshot, proposed, current, bodies=self.bodies)
+        projection = self.dat.project(state.collision_snapshot, proposed, current, bodies=self.bodies, lines=self.lines)
         projected = projection.positions
         if projection.needs_refresh[0]:
             state.collision_snapshot = self.detect(projected)
@@ -298,6 +299,8 @@ class Solver:
             inertial_out[self.pin_indices] = control.pin_targets
             if target_out is not inertial_out:
                 target_out[self.pin_indices] = control.pin_targets
+        if self.lines is not None:
+            self.lines.begin(inertial_out, target_out)
         if self.loss is not None:  # before the bodies begin their step: it changes their speeds
             self.loss.act(self, state.positions, state.velocity, damping, (inertial_out, target_out))
         return inertial_out, target_out
@@ -314,7 +317,8 @@ class Solver:
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
         if self.body_query is not None:
-            state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
+            seen = state.positions if self.lines is None else self.lines.ahead(self.model.config, state)
+            state.body_contact = self.body_query.query(seen, control.body_next, control.body_current)
         else:
             state.body_contact = None
         if state.previous_velocity is None:
@@ -348,7 +352,7 @@ class Solver:
                 for k in range(OPENING):
                     if self.bodies is not None and (k > 0 or far):
                         self.bodies.go_on()
-                    projection = self.dat.project(state.collision_snapshot, target, state.candidate, bodies=self.bodies)
+                    projection = self.dat.project(state.collision_snapshot, target, state.candidate, bodies=self.bodies, lines=self.lines)
                     state.candidate = projection.positions.detach()
                     if not projection.needs_refresh[0]:
                         break
@@ -393,6 +397,9 @@ class Solver:
         if self.bodies is not None:
             self.bodies.solve(self, current, state.positions, self.full_gradient, state.body_contact,
                               state.collision_snapshot.contacts, None, proposal)
+        if self.lines is not None:
+            self.lines.solve(self, current, state.positions, self.full_gradient, state.body_contact, state.collision_snapshot.contacts,
+                             None, proposal)
         proposal = self._truncate(state, proposal)
         energy = None
         terms = {}

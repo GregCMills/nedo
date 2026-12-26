@@ -174,6 +174,7 @@ class Hung:
 
     def hold(self, launch, struct, solver, x, whole=False):
         """Add to each body's matrix. whole: the rows are those of whole objects (joined.py)."""
+        from .hung_fibre import hold_fibres
         from .hung_skin import hold_skin
 
         if not whole:
@@ -184,3 +185,5 @@ class Hung:
             raise ValueError("Cells that hang on rigid bodies need a tet_lame")
         launch(_hold, warps(len(self.cells)), [struct, self.cells_wp, cells._tets_wp, cells._dm_inv_wp,
                                         from_torch(stiffness, dtype=wp.vec2), from_torch(x, dtype=wp.vec3)])
+        if not whole:
+            hold_fibres(launch, struct, solver, self.cells_wp, len(self.cells), x)

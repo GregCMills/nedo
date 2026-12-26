@@ -857,6 +857,7 @@ class BodyContactQuery:
         self._cache_val = None
         self._refit_plan_key = None
         self._refit_plan = None
+        self.holds = None  # what its points were taken from last, if whoever did it says so (solver/graph.py)
         self._listed = None  # the faces it was made with, the component of each, and which are left (keep_only)
 
     def _add_taken(self, taken):
@@ -988,7 +989,7 @@ class BodyContactQuery:
 
     def reset_mesh(self):
         """Drop cached BVH meshes while preserving precomputed face components."""
-        self.points = None
+        self.points = self.holds = None
         self.mesh = None
         self.component_meshes.clear()
         self.shapes.clear()
@@ -1000,6 +1001,7 @@ class BodyContactQuery:
 
     def refit(self, body, *, merged=True, update_bounds=True):
         dev = wp.device_from_torch(body.device)
+        self.holds = None
         if self.points is None:
             self.points = body.clone()
             self._body_accum.zero_()

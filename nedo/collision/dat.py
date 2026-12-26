@@ -8,7 +8,7 @@ import torch
 import warp as wp
 
 from ..state import ContactSnapshot
-from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from ..warp_utils import KernelLauncher, from_torch, pair_threads, warp_stream
 from .separators import ee_division_plane, plane_truncation_t, separation_eps, vt_division_plane
 
 wp.set_module_options({"enable_backward": False})
@@ -533,8 +533,9 @@ class DAT:
     def __init__(self, model, *, query_radius=0.02, gamma=0.85):
         wp.init()
         sm_count = wp.get_device(str(model.rest.device)).sm_count
-        self.launcher = KernelLauncher(max_blocks=sm_count * 12)
-        self._clip_max_threads = sm_count * 4 * 256
+        threads = pair_threads(sm_count, len(model.rest))
+        self.launcher = KernelLauncher(max_blocks=threads // 256)
+        self._clip_max_threads = min(sm_count * 4 * 256, threads)
         self.query_radius = query_radius
         self.gamma = gamma
         self._empty_counts = model.rest.new_empty(0, dtype=torch.int32)
@@ -582,7 +583,7 @@ class DAT:
 
     @torch.no_grad()
     def project(self, snapshot: ContactSnapshot, proposed: torch.Tensor, current: torch.Tensor,
-                *, pair_counts=None, track_moved_from: int = -1, relative: bool = False, guard=None, bodies=None,
+                *, pair_counts=None, track_moved_from: int = -1, relative: bool = False, guard=None, bodies=None, lines=None,
                 positions_out: torch.Tensor | None = None,
                 refresh_out: torch.Tensor | None = None) -> Projection:
         """The positions closest to `proposed` on the straight way from `current` that keep every pair
@@ -641,4 +642,6 @@ class DAT:
                 track_moved_from, refresh, self._stats_wp])
         if bodies is not None:  # a rigid body's points go the same share of their way (solver/rigid.py)
             bodies.follow(self, snapshot.reference, current, positions)
+        if lines is not None:  # and so do those of a line (solver/lines.py)
+            lines.follow(self, snapshot.reference, current, positions, bodies)
         return Projection(positions, refresh)

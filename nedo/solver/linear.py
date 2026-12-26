@@ -9,7 +9,7 @@ contacts and their friction. Ways of giving in more and more (a buckling sheet, 
 so H has no slope that leads uphill. Liquids are not in it, and the points of rigid bodies stay where they are.
 
 An energy term around the solver's own says by its class attribute `in_matrix` what it is: "tissue"
-(engine/physics/tissue_energy.py), "rubber", "firm", "ties", "lips" or "stitches". Of each kind there may be any number.
+(engine/physics/tissue_energy.py), "rubber", "firm", "fibre", "ties", "lips", "stitches" or "lines". Of each kind there may be any number.
 A term without the attribute is not in H. If it is stiff, most solves are turned down.
 
 It is solved with SWEEPS Chebyshev iterations, each of which passes on forces by one cell. They need a bound on the
@@ -37,7 +37,8 @@ import torch
 import warp as wp
 
 from ..energy.contact import contact_potential
-from ..energy.firm import far_enough, six_ways, stretched
+from ..energy.fibre import drawn, pair_ways, taut
+from ..energy.firm import far_enough, rise, six_ways, stretched
 from ..energy.kernels import (FrictionTable, _contact_bucket_limit, _ee_cull_and_closest, _vt_cull_and_closest, face_moduli,
                               pair_friction)
 from ..sums import Forces, Sum, add_force, from_units, sum_by
@@ -410,6 +411,46 @@ def _cells(x: wp.array[wp.vec3], tets: wp.array2d[wp.int32], dm: wp.array[wp.mat
                 W[3 * a + c, 3 * k] = stretch[c]
                 W[3 * a + c, 3 * k + 1] = shear[c]
                 W[3 * a + c, 3 * k + 2] = turn[c]
+    part = within(wp.ddot(W, W))
+    if part == 0.0:
+        return
+    for i in range(4):
+        for j in range(4):
+            slot = slots[t, 4 * i + j]
+            if slot >= 0:
+                for a_ in range(3):
+                    for c_ in range(3):
+                        if i != j or a_ <= c_:
+                            v = float(0.0)
+                            for k in range(9):
+                                v += W[3 * i + a_, k] * W[3 * j + c_, k]
+                            add_block(blocks, slot, 3 * a_ + c_, part * v)
+
+
+@wp.kernel(module="unique")
+def _fibres(x: wp.array[wp.vec3], tets: wp.array[wp.vec4i], inverse: wp.array[wp.mat33], law: wp.array[wp.vec3],
+            slots: wp.array2d[int], blocks: wp.array2d[wp.int64]):
+    """What the fibres of a cell resist that are taut (energy/fibre.py)."""
+    t = wp.tid()
+    if law[t][0] <= 0.0:
+        return
+    ids, d = tets[t], inverse[t]
+    o = x[ids[0]]
+    F = wp.matrix_from_cols(x[ids[1]] - o, x[ids[2]] - o, x[ids[3]] - o) * d
+    if not taut(F, law[t]):
+        return
+    s = drawn(F)
+    g = wp.matrix_from_rows(-(d[0] + d[1] + d[2]), d[0], d[1], d[2]) * s.rest
+    W = Cell()
+    for k in range(3):
+        i, j = (k + 1) % 3, (k + 2) % 3
+        both = pair_ways(s.size[i], s.size[j], law[t])
+        e0, e1, e2 = wp.sqrt(law[t][0] * rise(s.size[k], law[t][1], law[t][2])), wp.sqrt(0.5 * both[0]), wp.sqrt(0.5 * both[1])
+        for a in range(4):
+            for c in range(3):
+                W[3 * a + c, 3 * k] = e0 * s.now[c, k] * g[a, k]
+                W[3 * a + c, 3 * k + 1] = e1 * (s.now[c, i] * g[a, j] + s.now[c, j] * g[a, i])
+                W[3 * a + c, 3 * k + 2] = e2 * (s.now[c, i] * g[a, j] - s.now[c, j] * g[a, i])
     part = within(wp.ddot(W, W))
     if part == 0.0:
         return
@@ -951,6 +992,7 @@ class Linear:
         if solver.base_energy.has_cloth_elasticity:
             out += [("faces", none, model.faces), ("hinges", none, model.bending_indices)]
         out += [(kind, term, term.faces) for kind in ("rubber", "firm") for term in self.terms(solver, kind)]
+        out += [("fibre", term, term.tets) for term in self.terms(solver, "fibre")]
         for term in self.terms(solver, "ties") + self.terms(solver, "stitches"):
             out += [("ties", term, points) for points, *_ in term.ties()]
         return [(kind, term, e.long()) for kind, term, e in out if e is not None and len(e)]
@@ -1071,6 +1113,8 @@ class Linear:
                     self.launch(_cells, count, [v(x), b._tets_wp, b._dm_inv_wp, t(own, dtype=wp.vec2), *parts, t(self.over), *into])
             elif kind == "rubber":
                 self.launch(_rubber, count, [v(x), t(term.faces), t(term.inverse, dtype=wp.mat22), t(term.weight), float(term.limit), *into])
+            elif kind == "fibre":
+                self.launch(_fibres, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into[:2]])
             elif kind == "firm":
                 self.launch(_firm, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into])
             else:
@@ -1094,6 +1138,8 @@ class Linear:
                                      float(pairs.bucket_radius), stride, self.touch, self.sum.forces, mass, t(solver.model.pinned), config.dt, t(self.sheet)])
         for lips in self.terms(solver, "lips"):
             self.launch(_lips, len(lips.first), [v(x), t(lips.first), t(lips.second), v(lips.normal), t(lips.gap), float(lips.stiffness), self.touch])
+        for term in self.terms(solver, "lines"):
+            term.lines.note(solver, self.touch, x, start, pairs, pair_counts)
         self.launch(_places, MOST, [self.touch, blocks, diag, extra, t(self.taken)])
         rows, matrix, inverse = t(self.rows), t(self.matrix, dtype=wp.mat33), t(self.inverse, dtype=wp.mat33)
         self.launch(_settle, len(self.blocks), [blocks, rows, t(self.mirror), matrix])

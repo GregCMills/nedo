@@ -82,6 +82,12 @@ def _arg_device(value):
     return value.device
 
 
+def pair_threads(cores, points):
+    """How many threads share out a loop over contact pairs. A block of 256 for each of the GPU's cores is enough for the few
+    pairs of a small mesh, and launching more costs time whether they find work or not."""
+    return max(cores * 256, min(cores * 12 * 256, (8 * points + 255) // 256 * 256))
+
+
 class KernelLauncher:
     """Cache Warp Launch descriptors per (kernel, stream) without pinning temporary GPU tensors.
 

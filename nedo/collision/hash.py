@@ -309,10 +309,10 @@ class Detector:
 
 
 class SurfaceDetector(Detector):
-    """Run contact queries only on boundary vertices of a tetrahedral mesh."""
+    """Run contact queries only on boundary vertices of a tetrahedral mesh, and on those of edges without a face, as a line has."""
 
     def __init__(self, model, config: SolverConfig | None = None):
-        ids = model.faces.unique()
+        ids = torch.cat((model.faces.flatten(), model.edges.flatten())).unique()
         local = torch.full((len(model.rest),), -1, dtype=torch.long, device=ids.device)
         local[ids] = torch.arange(len(ids), device=ids.device)
         keys, nf = model.vertex_triangle_filter, len(model.faces)
