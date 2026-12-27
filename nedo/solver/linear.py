@@ -9,7 +9,7 @@ contacts and their friction. Ways of giving in more and more (a buckling sheet, 
 so H has no slope that leads uphill. Liquids are not in it, and the points of rigid bodies stay where they are.
 
 An energy term around the solver's own says by its class attribute `in_matrix` what it is: "tissue"
-(engine/physics/tissue_energy.py), "rubber", "firm", "fibre", "ties", "lips", "stitches" or "lines". Of each kind there may be any number.
+(engine/physics/tissue_energy.py), "rubber", "firm", "threads", "fibre", "ties", "lips", "stitches" or "lines". Of each kind there may be any number.
 A term without the attribute is not in H. If it is stiff, most solves are turned down.
 
 It is solved with SWEEPS Chebyshev iterations, each of which passes on forces by one cell. They need a bound on the
@@ -39,6 +39,7 @@ import warp as wp
 from ..energy.contact import contact_potential
 from ..energy.fibre import drawn, pair_ways, taut
 from ..energy.firm import far_enough, rise, six_ways, stretched
+from ..energy.threads import pull, stiffening
 from ..energy.kernels import (FrictionTable, _contact_bucket_limit, _ee_cull_and_closest, _vt_cull_and_closest, face_moduli,
                               pair_friction)
 from ..sums import Forces, Sum, add_force, from_units, sum_by
@@ -263,6 +264,33 @@ def _firm(x: wp.array[wp.vec3], faces: wp.array[wp.vec3i], inverse: wp.array[wp.
             W[3 * i + c, 3] = e3 * (b0[i] * s.second[c] - b1[i] * s.first[c])
             W[3 * i + c, 4] = e4 * b0[i] * n[c]
             W[3 * i + c, 5] = e5 * b1[i] * n[c]
+    put_sheet(f, ids, W, slots, blocks, extra)
+
+
+@wp.kernel(module="unique")
+def _threads(x: wp.array[wp.vec3], faces: wp.array[wp.vec3i], inverse: wp.array[wp.mat22], area: wp.array[float],
+             law: wp.array[wp.vec3], slots: wp.array2d[int], blocks: wp.array2d[wp.int64], extra: wp.array2d[wp.int64]):
+    """What the threads of a face resist (energy/threads.py): a pull along each, and a turn of one that is taut."""
+    f = wp.tid()
+    if law[f][0] + law[f][1] <= 0.0:
+        return
+    ids, d = faces[f], inverse[f]
+    a, b = x[ids[1]] - x[ids[0]], x[ids[2]] - x[ids[0]]
+    W = Sheet()
+    for k in range(2):
+        now = a * d[0, k] + b * d[1, k]
+        s = wp.max(wp.length(now), 1e-6)
+        along = now / s
+        aside = wp.normalize(wp.cross(along, wp.where(wp.abs(along[0]) < 0.6, wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0))))
+        third = wp.cross(along, aside)
+        whole = area[f] * law[f][k]
+        e0, e1 = wp.sqrt(whole * stiffening(s, law[f][2])), wp.sqrt(whole * wp.max(pull(s, law[f][2]), 0.0) / s)
+        share = wp.vec3(-d[0, k] - d[1, k], d[0, k], d[1, k])
+        for i in range(3):
+            for c in range(3):
+                W[3 * i + c, 3 * k] = e0 * share[i] * along[c]
+                W[3 * i + c, 3 * k + 1] = e1 * share[i] * aside[c]
+                W[3 * i + c, 3 * k + 2] = e1 * share[i] * third[c]
     put_sheet(f, ids, W, slots, blocks, extra)
 
 
@@ -991,7 +1019,7 @@ class Linear:
         out = [("cells", none, model.tets)]
         if solver.base_energy.has_cloth_elasticity:
             out += [("faces", none, model.faces), ("hinges", none, model.bending_indices)]
-        out += [(kind, term, term.faces) for kind in ("rubber", "firm") for term in self.terms(solver, kind)]
+        out += [(kind, term, term.faces) for kind in ("rubber", "firm", "threads") for term in self.terms(solver, kind)]
         out += [("fibre", term, term.tets) for term in self.terms(solver, "fibre")]
         for term in self.terms(solver, "ties") + self.terms(solver, "stitches"):
             out += [("ties", term, points) for points, *_ in term.ties()]
@@ -1117,6 +1145,8 @@ class Linear:
                 self.launch(_fibres, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into[:2]])
             elif kind == "firm":
                 self.launch(_firm, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into])
+            elif kind == "threads":
+                self.launch(_threads, count, [v(x), *(t(a, dtype=kind) for a, kind in term.inputs()), *into])
             else:
                 self.launch(_ties, count, [t(self.tied[k]), t(self.shares[k]), t(self.pull[k]), *into])
         grown, whose, first = self.grow.total[:len(self.whose)], t(self.whose), 0
